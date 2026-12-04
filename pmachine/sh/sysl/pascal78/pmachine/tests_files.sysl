@@ -1,0 +1,207 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The file services (`docs/pcode.md` § 9, Files): internal and external files, textfiles and files of
+// T, the look-ahead, the release of handles, and every trap the services name. A body's file
+// variables are its locals: a textfile at 8 (8 bytes), files of integer at 16 and 24 (8 bytes each).
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8_lossy
+import pcode.sh.sysl.pascal78.pcode.trap_name
+
+// External files: each `name=content` of `specs`, the contents' `|` standing for a line end.
+private disk(specs: []string) -> Map[string, Buf[u8]]
+    var m: Map[string, Buf[u8]] = map()
+
+    for s in specs
+        val eq = s.index_of("=").unwrap()
+        var b: Buf[u8] = buf()
+
+        b.extend(s[eq + 1..<s.bytes.len].replace_all("|", "\n").bytes)
+        m.put(s[0..<eq], b)
+
+    m
+
+// The run of the program block `body` (then `RET 0`) over external files `files`.
+private fran(body: string, files: Map[string, Buf[u8]]) -> Run
+    run_source_with_files(s".proc main 1 0 32\n${text(body)}\nRET 0\n", "".bytes, files, 100_000) match
+        Ok(r) -> r
+        Err(e) -> panic(s"the program did not assemble: $e")
+
+// What the run of `body` shows (output, then `!` and a trap's name), with no external files.
+private fshows(body: string) -> string = shown(fran(body, map()))
+
+// External file `name` as the run left it, `|` for each line end; `-` when it does not exist.
+private left(r: Run, name: string) -> string = r.files.get(name) match
+    Some(b) -> from_utf8_lossy(b.view()).replace_all("\n", "|")
+    None -> "-"
+
+// Reads a char from the textfile at 8 and writes it to the console.
+private val RC = "LLA 8 | CSP FRDC | LDCB 1 | CSP WRC"
+
+// Writes eof and eoln of the textfile at 8 to the console as T or F.
+private val STATE = "LLA 8 | CSP FEOF | LDCB 1 | CSP WRB | LLA 8 | CSP FEOL | LDCB 1 | CSP WRB"
+
+@test
+files_an_internal_textfile_is_written_then_read_back()
+    val w = "LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | LDCB 'a' | LDCB 2 | CSP FWRC | LLA 8 | CSP FWLN | LLA 8 | LDCI -42 | LDCB 0 | CSP FWRI"
+    val r = "LLA 8 | LDCB 0 | CSP FRST"
+
+    assert_eq(fshows(s"$w | $r | $RC | $RC | $RC | $RC | $RC | $RC | $STATE"), " a -42TT")
+    // Nothing reaches the console until it is read.
+    assert_eq(fshows(w), "")
+
+@test
+files_a_textfile_looks_ahead_without_taking()
+    val files = disk(["data=ab|c"])
+    val open = ".const nm \"data\" | LLA 8 | LCA nm | LDCB 4 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRST"
+    val buf_c = "LLA 8 | CSP FBUF | IND 0 | LDCB 1 | CSP WRC"
+    val get = "LLA 8 | CSP FGET"
+
+    assert_eq(shown(fran(s"$open | $buf_c | $buf_c | $get | $buf_c | $get | $buf_c | $STATE | $get | $buf_c | $STATE", files)), "aab FTcFF")
+    // The last line has no line end: eoln and eof turn true together after its last char.
+    assert_eq(shown(fran(s"$open | $get | $get | $get | $STATE | $get | $STATE", files)), "FFTT")
+    // get and f^ at the end trap EOF.
+    assert_eq(shown(fran(s"$open | $get | $get | $get | $get | $get", files)), "!EOF")
+    assert_eq(shown(fran(s"$open | $get | $get | $get | $get | $buf_c", files)), "!EOF")
+    // An empty file is at its end and at a line's.
+    assert_eq(shown(fran(s"$open | $STATE", disk(["data="]))), "TT")
+    // An empty line is a line end at once.
+    assert_eq(shown(fran(s"$open | $STATE | $get | $STATE | $RC", disk(["data=||x"]))), "FTFT ")
+
+@test
+files_text_reads_take_numbers_and_lines()
+    val files = disk(["data= 12 -3.5e1|x 7|"])
+    val open = ".const nm \"data\" | LLA 8 | LCA nm | LDCB 4 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRST"
+    val ri = "LLA 8 | CSP FRDI | LDCB 0 | CSP WRI | LDCB ',' | LDCB 1 | CSP WRC"
+    val rr = "LLA 8 | CSP FRDR | LDCB 1 | LDCB 1 | CSP WRF | LDCB ',' | LDCB 1 | CSP WRC"
+
+    assert_eq(shown(fran(s"$open | $ri | $rr | LLA 8 | CSP FRLN | $RC | $ri | $STATE", files)), "12,-35.0,x7,FT")
+    assert_eq(shown(fran(s"$open | LLA 8 | CSP FRLN | $ri", files)), "!INPUT")
+    assert_eq(shown(fran(s"$open | LLA 8 | CSP FRLN | LLA 8 | CSP FRLN | LLA 8 | CSP FRLN | $STATE | $ri", files)), "TT!EOF")
+
+@test
+files_text_writes_take_every_console_form()
+    val k = ".const s \"Pascal\" | .const nm \"res\" | LLA 8 | LCA nm | LDCB 3 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRWR"
+    val body = s"$k | LLA 8 | LCA s | LDCB 6 | LDCB 3 | CSP FWRS | LLA 8 | LDCB 1 | LDCB 5 | CSP FWRB | LLA 8 | LDCR 2.5 | LDCB 9 | CSP FWRR" +
+        " | LLA 8 | LDCR -2.5 | LDCB 6 | LDCB 2 | CSP FWRF | LLA 8 | CSP FWLN | LLA 8 | CSP FBUF | LDCB 'z' | STO | LLA 8 | CSP FPUT"
+    val r = fran(body, map())
+
+    assert_eq(shown(r), "")
+    assert_eq(left(r, "res"), "Pas TRUE 2.50E+00 -2.50|z")
+
+@test
+files_a_file_of_integer_holds_memory_images()
+    val put = "LLA 16 | CSP FBUF | LDCI 513 | STO | LLA 16 | CSP FPUT | LLA 16 | CSP FBUF | LDCI -2 | STO | LLA 16 | CSP FPUT"
+    val wi = "LLA 16 | CSP FBUF | IND 0 | LDCB 0 | CSP WRI | LDCB ' ' | LDCB 1 | CSP WRC"
+    val eof = "LLA 16 | CSP FEOF | LDCB 1 | CSP WRB"
+    val get = "LLA 16 | CSP FGET"
+    val nm = ".const nm \"ints\" | LLA 16 | LCA nm | LDCB 4 | CSP FEXT"
+    // The components on the file are their little-endian words.
+    val r = fran(s"$nm | LLA 16 | LDCB 2 | CSP FRWR | $eof | $put", map())
+
+    assert_eq(shown(r), "T")
+    assert_eq(r.files.get("ints").unwrap().view().len, 4)
+    assert_eq(r.files.get("ints").unwrap()[0], 1)
+    assert_eq(r.files.get("ints").unwrap()[1], 2)
+    assert_eq(r.files.get("ints").unwrap()[3], 0xFF)
+    // Read back with the look-ahead filled by reset and by get.
+    assert_eq(fshows(s"LLA 16 | LDCB 2 | CSP FRWR | $put | LLA 16 | LDCB 2 | CSP FRST | $eof | $wi | $wi | $get | $wi | $eof | $get | $eof"), "F513 513 -2 FT")
+    assert_eq(fshows(s"LLA 16 | LDCB 2 | CSP FRWR | $put | LLA 16 | LDCB 2 | CSP FRST | $get | $get | $wi"), "!EOF")
+    assert_eq(fshows(s"LLA 16 | LDCB 2 | CSP FRWR | $put | LLA 16 | LDCB 2 | CSP FRST | $get | $get | $get"), "!EOF")
+    // A trailing part of a component is not a component.
+    assert_eq(shown(fran(s"$nm | LLA 16 | LDCB 2 | CSP FRST | $wi | $get | $eof", disk(["ints=abc"]))), "25185 T")
+    // A file never written is empty.
+    assert_eq(fshows(s"LLA 16 | LDCB 2 | CSP FRST | $eof"), "T")
+
+@test
+files_external_files_are_completed_at_the_end_whatever_ends_it()
+    val open = ".const nm \"res\" | LLA 8 | LCA nm | LDCB 3 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | LDCB 'x' | LDCB 1 | CSP FWRC"
+
+    assert_eq(left(fran(open, map()), "res"), "x")
+    assert_eq(left(fran(s"$open | TRP 4", map()), "res"), "x")
+    // rewrite empties the host file at once; FEXT alone touches nothing.
+    assert_eq(left(fran(".const nm \"res\" | LLA 8 | LCA nm | LDCB 3 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRWR | TRP 4", disk(["res=old"])), "res"), "")
+    assert_eq(left(fran(".const nm \"res\" | LLA 8 | LCA nm | LDCB 3 | CSP FEXT", disk(["res=old"])), "res"), "old")
+    // reset completes the writes, then reads the host file.
+    assert_eq(shown(fran(s"$open | LLA 8 | LDCB 0 | CSP FRST | $RC | $STATE", map())), "xTT")
+    // An internal file leaves nothing.
+    assert_eq(fran("LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | CSP FWLN", map()).files.len(), 0)
+
+// A procedure whose local textfile at 8 is the external file `res`, rewritten and given `x`.
+private val WRITER = ".proc w 2 0 8 | LLA 8 | LCA nm | LDCB 3 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRWR" +
+    " | LLA 8 | LDCB 'x' | LDCB 1 | CSP FWRC | RET 0"
+
+@test
+files_a_return_a_goto_and_a_dispose_release_their_files()
+    val read_back = "LLA 8 | LCA nm | LDCB 3 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRST | LLA 8 | CSP FRDC | LDCB 1 | CSP WRC"
+    // The return completed the writes, so the program block reads them.
+    val ret = s".const nm \"res\" | .proc main 1 0 8 | CALL w | $read_back | RET 0 | $WRITER"
+
+    assert_eq(shown(ran_src(ret, "")), "x")
+    // A goto out of the procedure does the same.
+    val ljp = s".const nm \"res\" | .proc main 1 0 8 | CALL w | back: | $read_back | RET 0 | .proc w 2 0 8 | LLA 8 | LCA nm | LDCB 3 | CSP FEXT" +
+        " | LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | LDCB 'y' | LDCB 1 | CSP FWRC | LJP 1 back"
+
+    assert_eq(shown(ran_src(ljp, "")), "y")
+    // A file in a heap block is released by its dispose.
+    val dsp = ".const nm \"res\" | .proc main 1 0 10 | LLA 16 | NEW 8 | LDL 16 | LCA nm | LDCB 3 | CSP FEXT | LDL 16 | LDCB 0 | CSP FRWR" +
+        s" | LDL 16 | LDCB 'z' | LDCB 1 | CSP FWRC | LLA 16 | DSP 8 | $read_back | RET 0"
+
+    assert_eq(shown(ran_src(dsp, "")), "z")
+    // Released handles are given again: two hundred internal files, one after another.
+    val many = ".proc main 1 0 2 | LDCI 200 | STL 8 | top: | CALL p | LDL 8 | DECI 1 | DUP | STL 8 | FJP done | UJP top | done: | RET 0" +
+        " | .proc p 2 0 8 | LLA 8 | LDCB 0 | CSP FRWR | RET 0"
+
+    assert_eq(shown(ran_src(many, "")), "")
+
+@test
+files_the_standard_files_are_the_console()
+    // input at 8 and output at 16: the file services and the console services see one stream.
+    val std = "LLA 8 | LDCB 1 | CSP FSTD | LLA 16 | LDCB 2 | CSP FSTD"
+    val body = s"$std | LLA 8 | CSP FBUF | IND 0 | LDCB 1 | CSP WRC | CSP RDC | LDCB 1 | CSP WRC | LLA 16 | LLA 8 | CSP FRDC | LDCB 1 | CSP FWRC" +
+        " | CSP PKC | LDCB 1 | CSP WRC | LLA 8 | CSP FEOL | LDCB 1 | CSP WRB | LLA 16 | CSP FEOF | LDCB 1 | CSP WRB"
+
+    assert_eq(shown(ran_in(body, "abc\n")), "aabcFT")
+    assert_eq(shown(ran_in(s"$std | LLA 8 | LDCB 0 | CSP FRST", "")), "!FILEMODE")
+    assert_eq(shown(ran_in(s"$std | LLA 16 | LDCB 0 | CSP FRWR", "")), "!FILEMODE")
+    assert_eq(shown(ran_in(s"$std | LLA 8 | LDCB 'x' | LDCB 1 | CSP FWRC", "")), "!FILEMODE")
+    assert_eq(shown(ran_in(s"$std | LLA 16 | CSP FRDC", "")), "!FILEMODE")
+    assert_eq(shown(ran_in("LLA 8 | LDCB 3 | CSP FSTD", "")), "!OPCODE")
+
+@test
+files_every_misuse_traps()
+    // Neither reset nor rewritten.
+    for op in ["CSP FGET", "CSP FPUT", "CSP FBUF", "CSP FEOF", "CSP FEOL", "CSP FRLN", "CSP FWLN", "CSP FRDC"]
+        assert_eq(s"$op: ${fshows(s"LLA 8 | $op")}", s"$op: !FILEMODE")
+
+    // Reading what is being generated, and writing what is being inspected.
+    assert_eq(fshows("LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | CSP FGET"), "!FILEMODE")
+    assert_eq(fshows("LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | CSP FEOL"), "!FILEMODE")
+    assert_eq(fshows("LLA 8 | LDCB 0 | CSP FRWR | LLA 8 | CSP FRDI"), "!FILEMODE")
+    assert_eq(fshows("LLA 8 | LDCB 0 | CSP FRST | LLA 8 | CSP FPUT"), "!FILEMODE")
+    assert_eq(fshows("LLA 8 | LDCB 0 | CSP FRST | LLA 8 | LDCB 1 | LDCB 1 | CSP FWRI"), "!FILEMODE")
+    // A text service on a file of T.
+    assert_eq(fshows("LLA 16 | LDCB 2 | CSP FRST | LLA 16 | CSP FEOL"), "!FILEMODE")
+    assert_eq(fshows("LLA 16 | LDCB 2 | CSP FRST | LLA 16 | CSP FRDC"), "!FILEMODE")
+    assert_eq(fshows("LLA 16 | LDCB 2 | CSP FRWR | LLA 16 | CSP FWLN"), "!FILEMODE")
+    // A copy of a file variable is not the file.
+    assert_eq(fshows("LLA 16 | LDCB 2 | CSP FRWR | LLA 24 | LLA 16 | MOV 8 | LLA 24 | CSP FPUT"), "!FILEMODE")
+    // An address of 0.
+    assert_eq(fshows("LDCN | CSP FEOF"), "!NIL")
+    assert_eq(fshows("LDCN | LDCB 0 | CSP FRST"), "!NIL")
+    // A missing external file, and one the host cannot create.
+    assert_eq(fshows(".const nm \"none\" | LLA 8 | LCA nm | LDCB 4 | CSP FEXT | LLA 8 | LDCB 0 | CSP FRST"), "!FILEIO")
+    // No handle left: 13 besides the console.
+    var many = ".const nm \"f\" | .proc main 1 0 200"
+
+    for i in 0..<14 do many = many + s" | LLA ${8 + 8 * i} | LCA nm | LDCB 1 | CSP FEXT"
+
+    assert_eq(shown(ran_src(s"$many | RET 0", "")), "!FILEIO")
+    assert_eq(shown(ran_src(s"${many.replace_all(" | LLA 112 | LCA nm | LDCB 1 | CSP FEXT", "")} | RET 0", "")), "")
+
+@test
+files_the_trap_report_names_the_file_traps()
+    assert_eq(trap_name(19), "FILEMODE")
+    assert_eq(trap_name(20), "FILEIO")

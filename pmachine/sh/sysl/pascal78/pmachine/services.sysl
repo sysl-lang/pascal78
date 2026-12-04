@@ -28,7 +28,7 @@ val EXP: u8 = 19
 val LN: u8 = 20
 val ATN: u8 = 21
 
-private val LF = 10
+val LF = 10
 
 // `r`'s floating form in `w` characters (§ 9): the sign place, one digit, the point, w − 7 digits,
 // `E`, the exponent's sign and two digits.
@@ -50,11 +50,11 @@ fixed(r: f32, d: int) -> string
 private is_digit(c: int) -> bool = c >= int(u8('0')) && c <= int(u8('9'))
 
 impl Machine
-    // Writes `bytes` right-justified in `w`.
-    private put_padded(*self, bytes: []const u8, w: int)
-        for _ in 0..<w - int(bytes.len) do self.out.write(" ".bytes)
+    // Writes `bytes` right-justified in `w` to handle `h`.
+    private put_padded(*self, h: u8, bytes: []const u8, w: int)
+        for _ in 0..<w - int(bytes.len) do self.swrite(h, " ".bytes)
 
-        self.out.write(bytes)
+        self.swrite(h, bytes)
 
     // The next input byte without taking it: -1 at the end.
     peek(*self) -> int
@@ -70,46 +70,46 @@ impl Machine
     take(*self)
         if self.peek() != -1 then self.peeked = -2
 
-    private skip_blanks(*self)
+    private skip_blanks(*self, h: u8)
         loop
-            val c = self.peek()
+            val c = self.speek(h)
 
             if c != int(u8(' ')) && c != int(u8('\t')) && c != LF then break
 
-            self.take()
+            self.stake(h)
 
-    // Takes digits onto `into`, answering how many.
-    private digits(*self, into: *StrBuilder) -> int
+    // Takes digits from handle `h` onto `into`, answering how many.
+    private digits(*self, h: u8, into: *StrBuilder) -> int
         var n = 0
 
-        while is_digit(self.peek())
-            into.push(s"${char(u32(self.peek()))}")
-            self.take()
+        while is_digit(self.speek(h))
+            into.push(s"${char(u32(self.speek(h)))}")
+            self.stake(h)
             n += 1
 
         n
 
-    private read_int(*self) -> Result[unit, u8]
-        self.skip_blanks()
+    private read_int(*self, h: u8) -> Result[unit, u8]
+        self.skip_blanks(h)
 
-        if self.peek() == -1 then return Err(EOF)
+        if self.speek(h) == -1 then return Err(EOF)
 
         var neg = false
 
-        if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
-            neg = self.peek() == int(u8('-'))
-            self.take()
+        if self.speek(h) == int(u8('-')) || self.speek(h) == int(u8('+'))
+            neg = self.speek(h) == int(u8('-'))
+            self.stake(h)
 
-        if !is_digit(self.peek()) then return Err(INPUT)
+        if !is_digit(self.speek(h)) then return Err(INPUT)
 
         var v = 0
 
-        while is_digit(self.peek())
-            v = v * 10 + (self.peek() - int(u8('0')))
+        while is_digit(self.speek(h))
+            v = v * 10 + (self.speek(h) - int(u8('0')))
 
             if v > 32768 then return Err(INPUT)
 
-            self.take()
+            self.stake(h)
 
         if neg then v = -v
 
@@ -119,34 +119,34 @@ impl Machine
         Ok(())
     end read_int
 
-    private read_real(*self) -> Result[unit, u8]
-        self.skip_blanks()
+    private read_real(*self, h: u8) -> Result[unit, u8]
+        self.skip_blanks(h)
 
-        if self.peek() == -1 then return Err(EOF)
+        if self.speek(h) == -1 then return Err(EOF)
 
         var text = str_builder()
 
-        if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
-            text.push(s"${char(u32(self.peek()))}")
-            self.take()
+        if self.speek(h) == int(u8('-')) || self.speek(h) == int(u8('+'))
+            text.push(s"${char(u32(self.speek(h)))}")
+            self.stake(h)
 
-        if self.digits(&text) == 0 then return Err(INPUT)
+        if self.digits(h, &text) == 0 then return Err(INPUT)
 
-        if self.peek() == int(u8('.'))
+        if self.speek(h) == int(u8('.'))
             text.push(".")
-            self.take()
+            self.stake(h)
 
-            if self.digits(&text) == 0 then return Err(INPUT)
+            if self.digits(h, &text) == 0 then return Err(INPUT)
 
-        if self.peek() == int(u8('e')) || self.peek() == int(u8('E'))
+        if self.speek(h) == int(u8('e')) || self.speek(h) == int(u8('E'))
             text.push("e")
-            self.take()
+            self.stake(h)
 
-            if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
-                text.push(s"${char(u32(self.peek()))}")
-                self.take()
+            if self.speek(h) == int(u8('-')) || self.speek(h) == int(u8('+'))
+                text.push(s"${char(u32(self.speek(h)))}")
+                self.stake(h)
 
-            if self.digits(&text) == 0 then return Err(INPUT)
+            if self.digits(h, &text) == 0 then return Err(INPUT)
 
         parse_f32(text.finish()) match
             Ok(x) ->
@@ -157,17 +157,17 @@ impl Machine
             Err(_) -> Err(INPUT)
     end read_real
 
-    // `CSP n`.
-    service(*self, n: u8) -> Result[unit, u8]
+    // Console service `n` (0..13) on handle `h`: the console's own, or a file's for the file services.
+    console(*self, n: u8, h: u8) -> Result[unit, u8]
         if n == WRC
             val w = self.pop_int()
             val c: [1]u8 = [u8.wrap(self.pop())]
 
-            self.put_padded(c[..], w)
+            self.put_padded(h, c[..], w)
         elif n == WRI
             val w = self.pop_int()
 
-            self.put_padded(s"${self.pop_int()}".bytes, w)
+            self.put_padded(h, s"${self.pop_int()}".bytes, w)
         elif n == WRS
             val w = self.pop_int()
             val len = self.pop_int()
@@ -177,17 +177,17 @@ impl Machine
 
             for i in 0..<shown do bytes.push(self.rd8(a +% u16.wrap(i)))
 
-            self.put_padded(bytes.view(), w)
+            self.put_padded(h, bytes.view(), w)
         elif n == WRB
             val w = self.pop_int()
             val word = if self.pop() != 0 then "TRUE" else "FALSE"
             val len = int(word.bytes.len)
 
-            self.put_padded(word[0..<usize(if w < len then (if w < 0 then 0 else w) else len)].bytes, w)
+            self.put_padded(h, word[0..<usize(if w < len then (if w < 0 then 0 else w) else len)].bytes, w)
         elif n == WRR
             val w = self.pop_int()
 
-            self.out.write(floating(self.pop_real(), w).bytes)
+            self.swrite(h, floating(self.pop_real(), w).bytes)
         elif n == WRF
             val d = self.pop_int()
             val w = self.pop_int()
@@ -195,30 +195,42 @@ impl Machine
 
             if d < 1 then return Err(RANGE)
 
-            self.put_padded(fixed(r, d).bytes, w)
-        elif n == WLN then self.out.write("\n".bytes)
+            self.put_padded(h, fixed(r, d).bytes, w)
+        elif n == WLN then self.swrite(h, "\n".bytes)
         elif n == RDC
-            val c = self.peek()
+            val c = self.speek(h)
 
             if c == -1 then return Err(EOF)
 
-            self.take()
+            self.stake(h)
             self.push(u16(if c == LF then int(u8(' ')) else c))
-        elif n == RDI then self.read_int()?
-        elif n == RDR then self.read_real()?
+        elif n == RDI then self.read_int(h)?
+        elif n == RDR then self.read_real(h)?
         elif n == RLN
-            while self.peek() != -1 && self.peek() != LF do self.take()
+            while self.speek(h) != -1 && self.speek(h) != LF do self.stake(h)
 
-            self.take()
-        elif n == SEOF then self.push_bool(self.peek() == -1)
-        elif n == SEOL then self.push_bool(self.peek() == -1 || self.peek() == LF)
+            self.stake(h)
+        elif n == SEOF then self.push_bool(self.speek(h) == -1)
+        elif n == SEOL then self.push_bool(self.speek(h) == -1 || self.speek(h) == LF)
         elif n == PKC
-            val c = self.peek()
+            val c = self.speek(h)
 
             if c == -1 then return Err(EOF)
 
             self.push(u16(if c == LF then int(u8(' ')) else c))
-        elif n == SQT
+        else
+            return Err(SERVICE)
+
+        Ok(())
+    end console
+
+    // `CSP n`.
+    service(*self, n: u8) -> Result[unit, u8]
+        if n <= WLN then return self.console(n, H_OUTPUT)
+        if n <= PKC then return self.console(n, H_INPUT)
+        if n >= FSTD && n <= FRLN then return self.file_service(n)
+
+        if n == SQT
             val x = self.pop_real()
 
             if x < 0.0 then return Err(REALDOMAIN)
@@ -310,6 +322,6 @@ impl Machine
                     break
 
         self.wr16(a, 0)
-        Ok(())
+        self.release(u16(p), u16(p + size))
     end dispose
 end Machine

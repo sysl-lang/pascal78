@@ -1,20 +1,24 @@
 module sh.sysl.pascal78.pmachine
 
 // A whole run in-process: a code file, or p-code text assembled first, executed over given input
-// with its output captured. The tests and the conformance programs run through it.
+// with its output captured and its external files in memory. The tests and the conformance programs
+// run through it.
 
 import pcode.sh.sysl.pascal78.pcode.{CodeFile, assemble}
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.io.{bytes_reader, bytes_writer}
 import sysl.text.from_utf8_lossy
 
-// What a run did: its output, how it ended, how many instructions it took, and the stack it left —
-// up to 64 bytes from SP, which after the program block's `RET` still holds what its body pushed.
+// What a run did: its output, how it ended, how many instructions it took, the stack it left — up
+// to 64 bytes from SP, which after the program block's `RET` still holds what its body pushed — and
+// its external files as it left them, by name.
 struct Run
     output: string
     outcome: Outcome
     steps: u64
     top: Buf[u8]
+    files: Map[string, Buf[u8]]
 
 impl Run
     // The trap that ended it, if one did.
@@ -28,10 +32,13 @@ impl Run
         else 0
 
 // The run of `f` over `input`, stopped after `limit` instructions; why it cannot load instead.
-run_file(f: CodeFile, input: []const u8, limit: u64) -> Result[Run, string]
+run_file(f: CodeFile, input: []const u8, limit: u64) -> Result[Run, string] = run_with_files(f, input, map(), limit)
+
+// The same, its external files starting as `files` (by name; an absent one does not exist).
+run_with_files(f: CodeFile, input: []const u8, files: Map[string, Buf[u8]], limit: u64) -> Result[Run, string]
     var out = bytes_writer()
     var inp = bytes_reader(input)
-    var m = load(f, &out, &inp)?
+    var m = load_with(f, &out, &inp, memory_disk(files))?
     val outcome = m.run(limit)
     var top: Buf[u8] = buf()
     var a = int(m.sp)
@@ -40,12 +47,15 @@ run_file(f: CodeFile, input: []const u8, limit: u64) -> Result[Run, string]
         top.push(m.rd8(u16(a)))
         a += 1
 
-    Ok(Run(from_utf8_lossy(out.view()), outcome, m.steps, top))
+    Ok(Run(from_utf8_lossy(out.view()), outcome, m.steps, top, m.disk.files))
 
 // The run of p-code text `src`; an assembly error or a load failure as text instead.
-run_source(src: string, input: []const u8, limit: u64) -> Result[Run, string]
+run_source(src: string, input: []const u8, limit: u64) -> Result[Run, string] = run_source_with_files(src, input, map(), limit)
+
+// The same, with external files.
+run_source_with_files(src: string, input: []const u8, files: Map[string, Buf[u8]], limit: u64) -> Result[Run, string]
     val f = assemble(src) match
         Ok(f) -> f
         Err(e) -> return Err(s"$e")
 
-    run_file(f, input, limit)
+    run_with_files(f, input, files, limit)

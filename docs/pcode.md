@@ -117,7 +117,7 @@ above `c + 1`, traps `CALL`.
 ordinal or pointer, 2 for a real) out of the way, sets `SP ← MP + 8 + L + P` (dropping the frame and
 the arguments), restores `MP`, `PC`, `SEG` and `PROC` from the mark and the caller's mark, and pushes
 the n words back. A return whose dynamic link is 0 — from the program block — **halts** the program
-normally.
+normally. A return and a non-local `goto` release the file handles of the frames they drop (§ 9).
 
 **Evaluation-stack headroom.** The call checks for 512 bytes of room beyond the frame; within one
 procedure the compiler keeps the evaluation stack under 512 bytes (16 sets). No push checks for room,
@@ -188,11 +188,13 @@ with status 2 after a trap.
 | 11 | `STACK` | a call with no room for its frame and 512 bytes |
 | 12 | `HEAP` | `NEW` with no room |
 | 13 | `INPUT` | `RDI` or `RDR` finding no number, or one out of range |
-| 14 | `EOF` | a read at the end of the input |
+| 14 | `EOF` | a read at the end of the input or of a file being inspected (§ 9) |
 | 15 | `OPCODE` | an undefined opcode, or an operand outside its range |
 | 16 | `CALL` | a call to a procedure or segment that does not exist, or at an impossible level |
 | 17 | `SERVICE` | `CSP` of an undefined service |
 | 18 | `DISPOSE` | `DSP` of a pointer that is not a live heap block (where the interpreter can tell) |
+| 19 | `FILEMODE` | a file service its file's mode or kind does not allow: `get` or `read` on a file not reset, `put` or `write` on one not rewritten, `eof` or `f^` on one neither, `eoln` or a text service on a file of T, `reset` or `rewrite` of a standard file (§ 9) |
+| 20 | `FILEIO` | the host cannot do what a file service asks: read, create or write a host file, or give another handle (§ 9) |
 
 Reasons 1–63 are the machine's. `TRP n` raises reason `n` itself; the compiler uses it for errors it
 finds in the program's code paths (a `case` table's gaps are `TRP 7`), and a reason with no name here
@@ -346,7 +348,7 @@ Each compares the B bytes at two addresses as unsigned bytes, the first differen
 | Hex | Name | Operands | Stack | Semantics |
 | --- | --- | --- | --- | --- |
 | 80 | `NEW` | B | a → | allocate B bytes (B ≥ 1), zero-filled, and store the block's address at a; no room above NP below `SP − 512` traps `HEAP` |
-| 81 | `DSP` | B | a → | dispose of the B-byte block whose address is at a, and store nil at a; nil traps `NIL` |
+| 81 | `DSP` | B | a → | dispose of the B-byte block whose address is at a, and store nil at a; nil traps `NIL`. The file handles of variables in the block are released (§ 9) |
 | 88 | `CSP` | ub | varies | a host service (§ 9) |
 
 ## 7. Reals
@@ -447,8 +449,8 @@ value is written) except where a row says otherwise.
 | 20 | `LN` | r → r' | `ln`; r ≤ 0 traps `REALDOMAIN` |
 | 21 | `ATN` | r → r' | `arctan` |
 
-Services 32–63 are reserved for files (each taking the address of a file variable); 14–15 and 22–31
-for more console and arithmetic services. Any other n traps `SERVICE`.
+Services 32–51 are the file services below; 14–15, 22–31 and 52–63 are reserved for more console,
+arithmetic and file services. Any other n traps `SERVICE`.
 
 **The floating form** rounds r's exact value to max(w, 8) − 6 significant digits, ties to even, then
 writes them; a rounding that carries to a new digit moves the exponent (9.9999999 at 7 digits is
@@ -456,14 +458,103 @@ writes them; a rounding that carries to a new digit moves the exponent (9.999999
 the exact value to d places, ties to even; `-` is written only for r < 0 (so −0.001 at d = 2 is
 `-0.00`, and −0 is `0.00`).
 
+### Files
+
+The Report's files — `text` and `file of T`, the buffer variable `f^`, `reset`, `rewrite`, `get`,
+`put`, `eof`, `eoln`, and `read`, `write`, `readln`, `writeln` and `page` on any textfile — are a
+**file variable** in data space and services 32–51, each of which takes the variable's address `f`.
+
+**The file variable** is a variable like any other — in a frame, a record, an array or a heap block —
+of 6 + S bytes, S the size of the component type:
+
+```
+ f+0   u8    the handle: the host stream behind f; 0 while it has none
+ f+1   u8    the mode: 0 neither reset nor rewritten, 1 inspection (after reset), 2 generation (after rewrite)
+ f+2   u8    flags: bit 0 TEXT, bit 1 END (a file of T being inspected has no current component)
+ f+3   u8    0
+ f+4   u16   n, the bytes one component takes on the file: S for a file of T, 1 for a textfile
+ f+6   S     f^, the buffer variable, laid out as a variable of the component type
+```
+
+**All zero is a file variable never opened**, and that is what a frame's zero-filled locals and
+`NEW`'s zero-filled block hold, so a file variable needs no code to initialise it: `FRST` and `FRWR`
+set its mode, flags and n.
+
+**A textfile** is a file whose component type is `char` (`text`, `file of char`). Its components on
+the host are bytes, and a line ends with one byte 10; its `f^` is a char, so a word. **A file of T**
+holds its components as their memory images (§ 1), n bytes each, one after another.
+
+**Handles.** Handle 1 is the console's input and handle 2 its output; they exist for the whole run.
+Others are given out by `FEXT`, `FRST` and `FRWR`. **Services 0–13 are the text services on the
+console without an address** — `WRC` is `FWRC` to the output, `RDC` is `FRDC` from the input, `PKC`
+the char `FBUF` stores, and so on — and the two may be mixed on one console stream, because a textfile
+keeps its look-ahead in the stream, never in the variable.
+
+**Inspection.** A textfile looks at the stream's next byte without taking it: `f^` is that byte (a
+line end shows as a space), `eoln(f)` is true when it is a line end or there is none, `eof(f)` when
+there is none, and `get(f)` takes it. So a last line with no line end reads as though it had one,
+except that `eof` turns true together with `eoln` after its last character. A file of T reads ahead
+into `f^`: `FRST` and `FGET` read the next n bytes there or, when fewer than n are left (a trailing
+part of a component is never a component), set END.
+
+**Program parameters.** The program block begins by giving each file its heading lists a handle:
+`FSTD` for `input` and `output`, `FEXT` with the parameter's name for every other. How a name is bound
+to a host file is the interpreter's (§ 10). A file variable that is not a program parameter is
+**internal**: `FRST` or `FRWR` gives it a handle on a new, empty file of the interpreter's own, and
+nothing of that file outlives the handle.
+
+**Release.** A handle is released — an external file's writes completed on the host, an internal file
+discarded — when the storage holding its file variable is: after `RET` or `LJP`, every handle whose
+variable lies at or above NP and below the new SP; after `DSP`, every handle whose variable lies in
+the freed block; and every handle when the program halts or traps. A release that cannot complete an
+external file's writes traps `FILEIO` (at a halt, at the program block's `RET`).
+
+**Every file service** traps `NIL` for f = 0, and `FILEMODE` for a variable whose nonzero handle is not
+open for that variable (a copy, or garbage); n below is the component's bytes, **0 for a textfile**.
+
+| n | Name | Stack | Semantics |
+| --- | --- | --- | --- |
+| 32 | `FSTD` | f k → | f becomes a standard textfile: k = 1 the input (handle 1, inspection), k = 2 the output (handle 2, generation); another k traps `OPCODE` |
+| 33 | `FEXT` | f a m → | f becomes the external file named by the m bytes at a: it is given a handle bound to that name, and no host file is touched yet. No handle left traps `FILEIO` |
+| 34 | `FRST` | f n → | `reset(f)`. A standard file traps `FILEMODE`. A variable with no handle is given an internal one. An external file being generated has its writes completed; then the file is read from its start (one that does not exist or cannot be read traps `FILEIO`). Mode 1, TEXT as n says; a file of T reads its first component |
+| 35 | `FRWR` | f n → | `rewrite(f)`. A standard file traps `FILEMODE`; no handle, an internal one. The file is emptied (an external one created or truncated on the host at once; failing traps `FILEIO`). Mode 2 |
+| 36 | `FGET` | f → | `get(f)`: mode ≠ 1 traps `FILEMODE`; at the end traps `EOF`; a textfile takes one byte, a file of T reads the next component |
+| 37 | `FPUT` | f → | `put(f)`: mode ≠ 2 traps `FILEMODE`; appends f^ — a textfile's low byte, a file of T's n bytes |
+| 38 | `FBUF` | f → a | `f^`: the address f + 6. Mode 0 traps `FILEMODE`. In inspection, at the end traps `EOF`, and a textfile first stores its next byte there as a char (a line end as a space) |
+| 39 | `FEOF` | f → b | `eof(f)`: mode 0 traps `FILEMODE`; true in generation; in inspection, as above |
+| 40 | `FEOL` | f → b | `eoln(f)`: a file of T, or mode ≠ 1, traps `FILEMODE` |
+| 41 | `FWRC` | f c w → | `WRC` to f |
+| 42 | `FWRI` | f i w → | `WRI` to f |
+| 43 | `FWRS` | f a n w → | `WRS` to f |
+| 44 | `FWRB` | f b w → | `WRB` to f |
+| 45 | `FWRR` | f r w → | `WRR` to f |
+| 46 | `FWRF` | f r w d → | `WRF` to f |
+| 47 | `FWLN` | f → | `WLN` to f |
+| 48 | `FRDC` | f → c | `RDC` from f |
+| 49 | `FRDI` | f → i | `RDI` from f |
+| 50 | `FRDR` | f → r | `RDR` from f |
+| 51 | `FRLN` | f → | `RLN` from f |
+
+Services 41–47 trap `FILEMODE` on a file of T or a mode ≠ 2, and 48–51 on a file of T or a mode ≠ 1;
+otherwise each is its console service, traps included, on f's stream.
+
+**A program's file operations, compiled.** `read(f, x)` on a file of T is `x := f^; get(f)`, and
+`write(f, e)` is `f^ := e; put(f)`, through `FBUF`'s address; `page(f)` writes char 12 (`FWRC`).
+
 ## 10. What an interpreter chooses
 
 - the range of data space it uses, so the depth at which `STACK` and the size at which `HEAP` trap;
 - where in data space the pools go and what address `NEW` returns (a program cannot observe an
   address other than nil);
-- how it manages freed heap blocks, and whether it can detect `DISPOSE`.
+- how it manages freed heap blocks, and whether it can detect `DISPOSE`;
+- how a program parameter's name is bound to a host file (`FEXT`). **The Mac**: `p78run prog.pas
+  data=in.dat results=out.dat` binds each `name=path`, and a name given no path is the file of that
+  name in the current directory;
+- how many handles may be open at once, beyond which `FILEIO` traps (the Mac: handles 1–15, so 13 files
+  besides the console), and the numbers it gives them;
+- where an internal file is kept (the Mac: in memory; the Bitty 1000: a scratch file on its disk).
 
-A conformance program (`tests/pcode/`) does not depend on any of these.
+A conformance program (`tests/pcode/`) does not depend on any of these, and uses at most four files.
 
 ## 11. P-code text and the conformance programs
 
@@ -475,8 +566,10 @@ and assembling it gives the same bytes.
 
 Each conformance program under `tests/pcode/` is `X.pa`, with `X.out` the exact bytes it must write,
 `X.in` its input where it reads any, and `X.trap` the exact trap report (§ 5) where it must end by a
-trap. An interpreter conforms when every program writes its `.out` and ends as its `.trap` says (or
-halts where there is none).
+trap. A program with external files binds each name `F` to `X.F`, which holds the file's bytes before
+the run where it exists (`FRST` of one that does not traps `FILEIO`), and must leave exactly the bytes
+of `X.F.out` in every file that has one. An interpreter conforms when every program writes its `.out`,
+leaves its files as their `.out`s say, and ends as its `.trap` says (or halts where there is none).
 
 ## 12. Open questions
 
@@ -485,7 +578,5 @@ halts where there is none).
   and rounds once, and Bitty Pascal will compute them with its own routines; the two can differ in the
   last bit on a hard case. Either Bitty Pascal's routines become the definition (and the Mac copies
   their algorithm), or both are made correctly rounded. The conformance tests use exact cases only.
-- **Files.** Services 32–63 are reserved; the file variable's layout (a buffer variable `f^`, the
-  mode, a host handle) is not yet designed.
 - **Sets of fewer than 256 elements on the stack.** Every set on the stack is 32 bytes. A compiler that
   wanted cheaper small sets would need a second family of opcodes.

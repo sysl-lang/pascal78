@@ -32,6 +32,8 @@ val OPCODE: u8 = 15
 val CALL: u8 = 16
 val SERVICE: u8 = 17
 val DISPOSE: u8 = 18
+val FILEMODE: u8 = 19
+val FILEIO: u8 = 20
 
 // The data space this interpreter uses (§ 10): the pools from `DATA_LO`, the stack down from `DATA_HI`.
 val DATA_LO: u16 = 0x0100
@@ -104,11 +106,18 @@ struct Machine
     // The instruction being executed: where it started and its opcode.
     at: u16
     op: u8
+
+    // The host's files, and the handles open on them, by number (`files.sysl`).
+    disk: Disk
+    files: Buf[HFile]
 end Machine
 
-// A machine with `f` loaded, its console on `out` and `input`, and the entry procedure called: ready
-// to `run`. Answers why the file cannot be loaded (pools past the data space) instead.
-load(f: CodeFile, out: *Writer, input: *Reader) -> Result[Machine, string]
+// A machine with `f` loaded, its console on `out` and `input`, no files, and the entry procedure
+// called: ready to `run`. Answers why the file cannot be loaded (pools past the data space) instead.
+load(f: CodeFile, out: *Writer, input: *Reader) -> Result[Machine, string] = load_with(f, out, input, memory_disk(map()))
+
+// The same, its external files on `disk`.
+load_with(f: CodeFile, out: *Writer, input: *Reader, disk: Disk) -> Result[Machine, string]
     var segs: Buf[Loaded] = buf()
     var mem = buf_filled(65536, u8(0))
     var at = int(DATA_LO)
@@ -121,7 +130,11 @@ load(f: CodeFile, out: *Writer, input: *Reader) -> Result[Machine, string]
         segs.push(Loaded(s.code, s.procs, u16(at), u16(s.pool.len())))
         at += int(s.pool.len())
 
-    var m = Machine(mem, segs, 0, DATA_HI, 0, 0, u16(at), 0, 0, map(), buf(), out, input, -2, 0, 0, 0)
+    var handles: Buf[HFile] = buf()
+
+    for _ in 0..<HANDLES do handles.push(HFile())
+
+    var m = Machine(mem, segs, 0, DATA_HI, 0, 0, u16(at), 0, 0, map(), buf(), out, input, -2, 0, 0, 0, disk, handles)
 
     m.enter(f.entry_seg, f.entry_proc, 0) match
         Ok(_) -> ()
@@ -129,7 +142,7 @@ load(f: CodeFile, out: *Writer, input: *Reader) -> Result[Machine, string]
 
     m.gp = m.mp
     Ok(m)
-end load
+end load_with
 
 impl Machine
     rd8(self, a: u16) -> u8 = self.mem[usize(a)]
@@ -341,9 +354,17 @@ impl Machine
         self.op = 0
         self.steps += 1
 
+        // The end of the run, either way, releases every file (§ 9).
         self.execute() match
-            Ok(halted) -> if halted then Halted else Limit
-            Err(r) -> Trapped(Trap(r, seg, proc, self.at, self.op))
+            Ok(halted) ->
+                if !halted then return Limit
+
+                self.release_all() match
+                    Ok(_) -> Halted
+                    Err(r) -> Trapped(Trap(r, seg, proc, self.at, self.op))
+            Err(r) ->
+                _ = self.release_all()
+                Trapped(Trap(r, seg, proc, self.at, self.op))
 
     // The integer binary operations: `i j → k`.
     private arith(*self, op: u8) -> Result[unit, u8]
@@ -682,6 +703,7 @@ impl Machine
             self.proc = self.rd8(f +% 6)
             self.seg = self.rd8(f +% 7)
             self.pc = t
+            self.release(self.np, self.sp)?
         elif op == pc.CALL
             val p = self.fetch8()?
 
@@ -707,7 +729,12 @@ impl Machine
             if self.proc_of(s, p)?.level < 2 then return Err(CALL)
 
             self.enter(s, p, sl)?
-        elif op == pc.RET then return Ok(self.ret(self.fetch8()?))
+        elif op == pc.RET
+            val halted = self.ret(self.fetch8()?)
+
+            if !halted then self.release(self.np, self.sp)?
+
+            return Ok(halted)
         elif op == pc.NEW then self.new_block()?
         elif op == pc.DSP then self.dispose()?
         elif op == pc.CSP then self.service(self.fetch8()?)?

@@ -1,0 +1,342 @@
+module sh.sysl.pascal78.pmachine
+
+// The file services (`docs/pcode.md` § 9, Files): the file variable in data space, the handles behind
+// it, and the host files they stand for. On the Mac a handle holds its file's whole contents in memory:
+// an external file is read from the host at `FRST` and written back when its writes are completed (at
+// release, or at the next `FRST`); an internal file never leaves memory.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{read_bytes, write_bytes}
+import sysl.text.from_utf8_lossy
+
+// The file services' numbers (§ 9).
+val FSTD: u8 = 32
+val FEXT: u8 = 33
+val FRST: u8 = 34
+val FRWR: u8 = 35
+val FGET: u8 = 36
+val FPUT: u8 = 37
+val FBUF: u8 = 38
+val FEOF: u8 = 39
+val FEOL: u8 = 40
+val FWRC: u8 = 41
+val FWLN: u8 = 47
+val FRDC: u8 = 48
+val FRLN: u8 = 51
+
+// The console's handles.
+val H_INPUT: u8 = 1
+val H_OUTPUT: u8 = 2
+
+// The handles this interpreter has (§ 10): 1..15.
+val HANDLES = 16
+
+// A file variable's modes and flags (§ 9).
+val M_NONE: u8 = 0
+val M_INSPECT: u8 = 1
+val M_GENERATE: u8 = 2
+val F_TEXT: u8 = 1
+val F_END: u8 = 2
+
+// Where the host's files are: the file system, or (for the tests) a map of paths to contents.
+struct Disk
+    // The program parameters' bindings: a name to the path it was given.
+    binds: Map[string, string]
+    // Whether the files are `files` rather than the file system's.
+    in_memory: bool
+    files: Map[string, Buf[u8]]
+
+// Files on the file system, the parameters bound as `binds` says.
+host_disk(binds: Map[string, string]) -> Disk = Disk(binds, false, map())
+
+// Files held in memory, starting as `files`; each parameter's path is its name.
+memory_disk(files: Map[string, Buf[u8]]) -> Disk = Disk(map(), true, files)
+
+impl Disk
+    // The host path parameter `name` stands for: its binding, or the name itself.
+    path_of(self, name: string) -> string = self.binds.get(name).unwrap_or(name)
+
+    read(self, path: string) -> Result[Buf[u8], u8]
+        if self.in_memory
+            return self.files.get(path) match
+                Some(b) ->
+                    var copy: Buf[u8] = buf()
+
+                    copy.extend(b.view())
+                    Ok(copy)
+                None -> Err(FILEIO)
+
+        read_bytes(path) match
+            Ok(b) ->
+                var copy: Buf[u8] = buf()
+
+                copy.extend(b)
+                Ok(copy)
+            Err(_) -> Err(FILEIO)
+
+    write(*self, path: string, bytes: []const u8) -> Result[unit, u8]
+        if self.in_memory
+            var copy: Buf[u8] = buf()
+
+            copy.extend(bytes)
+            self.files.put(path, copy)
+            return Ok(())
+
+        write_bytes(path, bytes) match
+            Ok(_) -> Ok(())
+            Err(_) -> Err(FILEIO)
+end Disk
+
+// A handle's file.
+struct HFile
+    // The file variable it serves; 0 for a free handle.
+    fv: u16 = 0
+    // An external file's host path; an internal file has none.
+    external: bool = false
+    path: string = ""
+    // The file's contents, and where reading has reached.
+    data: Buf[u8] = buf()
+    pos: usize = 0
+    // Written since the host file last received `data`.
+    dirty: bool = false
+
+impl Machine
+    // ---- streams ----------------------------------------------------------------------------
+
+    // The next byte of handle `h`'s stream without taking it: -1 at the end.
+    speek(*self, h: u8) -> int
+        if h == H_INPUT then return self.peek()
+
+        val f = self.files[usize(h)]
+
+        if f.pos < f.data.len() then int(f.data[f.pos]) else -1
+
+    // Takes the byte `speek` answered.
+    stake(*self, h: u8)
+        if h == H_INPUT then return self.take()
+
+        if self.files[usize(h)].pos < self.files[usize(h)].data.len() then self.files[usize(h)].pos += 1
+
+    // Writes `bytes` to handle `h`'s stream.
+    swrite(*self, h: u8, bytes: []const u8)
+        if h == H_OUTPUT then return self.out.write(bytes)
+
+        self.files[usize(h)].data.extend(bytes)
+        self.files[usize(h)].dirty = true
+
+    // ---- the file variable ------------------------------------------------------------------
+
+    // The handle of the file variable at `f`, 0 for none: `NIL` for f = 0, `FILEMODE` for a handle not
+    // open for it.
+    handle(self, f: u16) -> Result[u8, u8]
+        if f == 0 then return Err(NIL)
+
+        val h = self.rd8(f)
+
+        if h == 0 || h == H_INPUT || h == H_OUTPUT then return Ok(h)
+        if int(h) >= HANDLES || self.files[usize(h)].fv != f then return Err(FILEMODE)
+
+        Ok(h)
+
+    mode(self, f: u16) -> u8 = self.rd8(f +% 1)
+
+    is_text(self, f: u16) -> bool = self.rd8(f +% 2) & F_TEXT != 0
+
+    // The handle of textfile `f` in mode `m`; `FILEMODE` for a file of T or another mode.
+    text_handle(self, f: u16, m: u8) -> Result[u8, u8]
+        val h = self.handle(f)?
+
+        if !self.is_text(f) || self.mode(f) != m then return Err(FILEMODE)
+
+        Ok(h)
+
+    // A free handle given to the file variable at `f`; `FILEIO` when none is left.
+    give(*self, f: u16, external: bool, path: string) -> Result[u8, u8]
+        for h in 3..<HANDLES
+            if self.files[h].fv == 0
+                self.files[h] = HFile(fv = f, external = external, path = path)
+                self.wr8(f, u8(h))
+                return Ok(u8(h))
+
+        Err(FILEIO)
+
+    // A file of T's next component read into `f^`, or END set when fewer than n bytes are left.
+    fill(*self, f: u16, h: u8)
+        val n = usize(self.rd16(f +% 4))
+        val file = self.files[usize(h)]
+
+        if file.pos + n > file.data.len()
+            self.wr8(f +% 2, self.rd8(f +% 2) | F_END)
+            return
+
+        for i in 0..<n do self.wr8(f +% 6 +% u16(i), file.data[file.pos + i])
+
+        self.files[usize(h)].pos += n
+
+    // ---- release ----------------------------------------------------------------------------
+
+    // Releases handle `h`: an external file's writes completed on the host, an internal file dropped.
+    // The handle is free afterwards even when the host refuses the writes (`FILEIO`).
+    close(*self, h: u8) -> Result[unit, u8]
+        val file = self.files[usize(h)]
+
+        self.files[usize(h)] = HFile()
+
+        if file.external && file.dirty then return self.disk.write(file.path, file.data.view())
+
+        Ok(())
+
+    // Releases every handle whose file variable lies in `lo` ..< `hi`.
+    release(*self, lo: u16, hi: u16) -> Result[unit, u8]
+        var result: Result[unit, u8] = Ok(())
+
+        for h in 3..<HANDLES
+            val fv = self.files[h].fv
+
+            if fv != 0 && fv >= lo && fv < hi
+                val r = self.close(u8(h))
+
+                if r.is_err() then result = r
+
+        result
+
+    // Releases every handle, at the end of the run.
+    release_all(*self) -> Result[unit, u8] = self.release(1, 0xFFFF)
+
+    // ---- the services -----------------------------------------------------------------------
+
+    // `CSP n` for n in 32..51.
+    file_service(*self, n: u8) -> Result[unit, u8]
+        if n >= FWRC && n <= FWLN
+            // The file sits under the console service's operands.
+            val under: [7]u16 = [4, 4, 6, 4, 6, 8, 0]
+            val f = self.rd16(self.sp +% under[usize(n - FWRC)])
+            val h = self.text_handle(f, M_GENERATE)?
+
+            self.console(n - FWRC, h)?
+            self.pop()
+            return Ok(())
+
+        if n >= FRDC && n <= FRLN
+            val f = self.pop()
+            val h = self.text_handle(f, M_INSPECT)?
+
+            return self.console(n - FRDC + RDC, h)
+
+        if n == FSTD
+            val k = self.pop()
+            val f = self.pop_addr()?
+
+            if k != 1 && k != 2 then return Err(OPCODE)
+
+            self.wr8(f, u8(k))
+            self.wr8(f +% 1, u8(k))
+            self.wr8(f +% 2, F_TEXT)
+            self.wr8(f +% 3, 0)
+            self.wr16(f +% 4, 1)
+            return Ok(())
+
+        if n == FEXT
+            val m = self.pop_int()
+            val a = self.pop_addr()?
+            val f = self.pop_addr()?
+            var name: Buf[u8] = buf()
+
+            for i in 0..<m do name.push(self.rd8(a +% u16.wrap(i)))
+
+            val path = self.disk.path_of(from_utf8_lossy(name.view()))
+
+            self.give(f, true, path)?
+            self.wr8(f +% 1, M_NONE)
+            return Ok(())
+
+        if n == FRST || n == FRWR then return self.open(n == FRST)
+
+        val f = self.pop()
+        val h = self.handle(f)?
+        val m = self.mode(f)
+
+        if n == FGET
+            if m != M_INSPECT then return Err(FILEMODE)
+
+            if self.is_text(f)
+                if self.speek(h) == -1 then return Err(EOF)
+
+                self.stake(h)
+            else
+                if self.rd8(f +% 2) & F_END != 0 then return Err(EOF)
+
+                self.fill(f, h)
+        elif n == FPUT
+            if m != M_GENERATE then return Err(FILEMODE)
+
+            val len = if self.is_text(f) then 1 else int(self.rd16(f +% 4))
+            var bytes: Buf[u8] = buf()
+
+            for i in 0..<len do bytes.push(self.rd8(f +% 6 +% u16(i)))
+
+            self.swrite(h, bytes.view())
+        elif n == FBUF
+            if m == M_NONE then return Err(FILEMODE)
+
+            if m == M_INSPECT
+                if self.is_text(f)
+                    val c = self.speek(h)
+
+                    if c == -1 then return Err(EOF)
+
+                    self.wr16(f +% 6, u16(if c == LF then int(u8(' ')) else c))
+                elif self.rd8(f +% 2) & F_END != 0
+                    return Err(EOF)
+
+            self.push(f +% 6)
+        elif n == FEOF
+            if m == M_NONE then return Err(FILEMODE)
+
+            self.push_bool(m == M_GENERATE || (if self.is_text(f) then self.speek(h) == -1 else self.rd8(f +% 2) & F_END != 0))
+        elif n == FEOL
+            if !self.is_text(f) || m != M_INSPECT then return Err(FILEMODE)
+
+            self.push_bool(self.speek(h) == -1 || self.speek(h) == LF)
+        else
+            return Err(SERVICE)
+
+        Ok(())
+    end file_service
+
+    // `FRST` (`reset` when `reading`) and `FRWR`: `f n →`.
+    private open(*self, reading: bool) -> Result[unit, u8]
+        val n = self.pop()
+        val f = self.pop()
+        var h = self.handle(f)?
+
+        if h == H_INPUT || h == H_OUTPUT then return Err(FILEMODE)
+        if h == 0 then h = self.give(f, false, "")?
+
+        val file = self.files[usize(h)]
+
+        if reading
+            if file.external
+                if file.dirty
+                    self.files[usize(h)].dirty = false
+                    self.disk.write(file.path, file.data.view())?
+
+                self.files[usize(h)].data = self.disk.read(file.path)?
+        else
+            self.files[usize(h)].data = buf()
+            self.files[usize(h)].dirty = false
+
+            if file.external then self.disk.write(file.path, [])?
+
+        self.files[usize(h)].pos = 0
+        self.wr8(f +% 1, if reading then M_INSPECT else M_GENERATE)
+        self.wr8(f +% 2, if n == 0 then F_TEXT else 0)
+        self.wr8(f +% 3, 0)
+        self.wr16(f +% 4, if n == 0 then 1 else n)
+
+        if reading && n != 0 then self.fill(f, h)
+
+        Ok(())
+    end open
+end Machine
