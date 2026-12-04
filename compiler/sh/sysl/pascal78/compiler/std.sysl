@@ -30,7 +30,7 @@ impl Compiler
                     self.next()
                     return Ok(s.proc)
 
-                if f.field < 0 && s.kind == SVar && s.ty >= 0 && self.kind(s.ty) == KFile
+                if f.field < 0 && s.kind == SVar && s.ty != T_TEXT && s.ty >= 0 && self.kind(s.ty) == KFile
                     return fail(t.pos, "files other than input and output are not supported yet")
             None -> ()
 

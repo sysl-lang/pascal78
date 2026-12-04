@@ -539,6 +539,8 @@ impl Compiler
             if !self.is_ordinal(e.ty) then return fail(ep, s"a set's elements are ordinals, not ${self.type_name(e.ty)}")
             if base >= 0 && self.host(base) != self.host(e.ty) then return fail(ep, "a set's elements are all of one type")
 
+            if e.mode == MConst && (e.ival < 0 || e.ival > 255) then return fail(ep, s"the set element ${e.ival} is outside 0..255")
+
             base = e.ty
             self.load(e)
 
@@ -547,6 +549,7 @@ impl Compiler
                 val h = self.expression()?
 
                 if self.host(h.ty) != self.host(base) then return fail(hp, "the bounds of an element range are of different types")
+                if h.mode == MConst && (h.ival < 0 || h.ival > 255) then return fail(hp, s"the set element ${h.ival} is outside 0..255")
 
                 self.load(h)
                 self.emit("SRS")

@@ -1,0 +1,125 @@
+module sh.sysl.pascal78.compiler
+@tests
+
+// The compile errors the Report implies, one by one, each with the place it names. A program here is
+// `prog(decls, body)`: line 2 holds the declarations, line 4 the statements.
+
+@test
+err_names_must_be_declared_and_declared_once()
+    assert_eq(errs(prog("var i: integer;", "j := 1")), "4:1: 'j' is not declared")
+    assert_eq(errs(prog("var i: integer; i: char;", "")), "2:17: 'i' is declared twice in this block")
+    assert_eq(errs(prog("var x: colour;", "")), "2:8: 'colour' is not declared")
+    assert_eq(errs(prog("type c = (red, green); var red: integer;", "")), "2:28: 'red' is declared twice in this block")
+    // A name may be declared again in an inner block.
+    assert_eq(errs(prog("var i: integer; procedure p; var i: char; begin i := 'a' end;", "i := 1")), "ok")
+
+@test
+err_types_must_match()
+    assert_eq(errs(prog("var i: integer; b: boolean;", "i := b")), "4:6: boolean is not assignment compatible with integer")
+    assert_eq(errs(prog("var i: integer; r: real;", "i := r")), "4:6: real is not assignment compatible with integer")
+    assert_eq(errs(prog("var i: integer; r: real;", "r := i")), "ok")
+    assert_eq(errs(prog("var c: char;", "c := 'ab'")), "4:6: a string of 2 characters is not assignment compatible with char")
+    assert_eq(errs(prog("var s: packed array [1..3] of char;", "s := 'abcd'")), "4:6: a string of 4 characters is not assignment compatible with a string of 3 characters")
+    assert_eq(errs(prog("var i: integer;", "i := 1 + true")), "4:8: '+' cannot combine integer and boolean")
+    assert_eq(errs(prog("var b: boolean;", "b := 1 and 2")), "4:8: the operands of 'and' are boolean")
+    assert_eq(errs(prog("var b: boolean;", "b := 1 < 'a'")), "4:8: integer and char cannot be compared")
+    assert_eq(errs(prog("var r: real;", "r := 5 div 2.0")), "4:8: the operands of 'div' are integers")
+    assert_eq(errs(prog("", "if 1 then")), "4:4: a condition is boolean, not integer")
+    assert_eq(errs(prog("var a, b: array [1..2] of integer;", "a := b")), "ok")
+    assert_eq(errs(prog("var a: array [1..2] of integer; b: array [1..2] of integer;", "a := b")), "4:6: an array is not assignment compatible with an array")
+
+@test
+err_constants_cannot_be_assigned_and_stay_in_range()
+    assert_eq(errs(prog("const k = 5;", "k := 6")), "4:1: 'k' is not a variable or a procedure")
+    assert_eq(errs(prog("var d: 1..10;", "d := 11")), "4:6: the constant 11 is outside the range 1..10 of the subrange 1..10 of integer")
+    assert_eq(errs(prog("var d: 1..10;", "d := 10")), "ok")
+    assert_eq(errs(prog("var a: array [1..3] of integer;", "a[4] := 0")), "4:3: the index 4 is outside the array's bounds 1..3")
+    assert_eq(errs(prog("type t = 5..1;", "")), "2:10: the lower bound of a subrange exceeds its upper bound")
+    assert_eq(errs(prog("var c: char;", "c := chr(256)")), "4:10: chr(256) is outside the characters 0..255")
+    assert_eq(errs(prog("type e = (a, b); var x: e;", "x := succ(b)")), "4:11: succ of this constant is outside e")
+    assert_eq(errs(prog("const m = -maxint; n = -'a';", "")), "2:24: a sign cannot stand before a string")
+    assert_eq(errs(prog("const c = 'a'; n = -c;", "")), "2:20: a sign stands only before a number")
+
+@test
+err_calls_take_the_right_parameters()
+    val p = "var i: integer; c: char; procedure p(a: integer; var b: integer); begin b := a end;"
+
+    assert_eq(errs(prog(p, "p(1, i)")), "ok")
+    assert_eq(errs(prog(p, "p(1)")), "4:1: 'p' takes 2 parameters, but 1 parameter is given")
+    assert_eq(errs(prog(p, "p(1, i, 3)")), "4:9: 'p' takes 2 parameters, and this is one too many")
+    assert_eq(errs(prog(p, "p(1, 2)")), "4:6: the actual parameter for variable parameter 'b' must be a variable")
+    assert_eq(errs(prog(p, "p(1, c)")), "4:6: the variable is char, but variable parameter 'b' is integer")
+    // The Report's order of a block's parts.
+    assert_eq(errs(prog("procedure q; begin end; var k: integer;", "")), "2:25: 'begin' expected, found 'var'")
+    assert_eq(errs(prog(p, "p('x', i)")), "4:3: char is not assignment compatible with integer")
+    assert_eq(errs(prog("function f: integer; begin f := 1 end;", "f")), "4:1: 'f' is a function, and a function call is not a statement")
+    assert_eq(errs(prog("var i: integer; procedure q; begin end;", "i := q")), "4:6: 'q' is a procedure and has no value")
+    assert_eq(errs(prog("var s: packed record a, b: char end; procedure q(var c: char); begin end;", "q(s.a)")), "4:3: a component of a packed variable cannot be a variable parameter")
+
+@test
+err_functions_assign_their_result_in_their_own_block()
+    assert_eq(errs(prog("function f: integer; begin end;", "")), "2:10: the function 'f' never assigns its result")
+    assert_eq(errs(prog("function f: integer; begin f := 1 end;", "f := 2")), "4:1: the result of 'f' can be assigned only within its own block")
+    assert_eq(errs(prog("function f: integer; procedure g; begin f := 2 end; begin g end;", "")), "ok")
+    assert_eq(errs(prog("type r = record a: integer end; function f: r; begin end;", "")), "2:45: a function's result type is an ordinal, real or pointer type")
+
+@test
+err_goto_into_a_structured_statement_is_refused()
+    assert_eq(errs(prog("label 1;", "goto 1; if true then 1: writeln")), "4:6: goto 1 jumps into a structured statement")
+    assert_eq(errs(prog("label 1;", "if true then 1: writeln; goto 1")), "4:31: goto 1 jumps into a structured statement")
+    assert_eq(errs(prog("label 1;", "while true do begin 1: writeln end; goto 1")), "4:42: goto 1 jumps into a structured statement")
+    assert_eq(errs(prog("label 1;", "if true then begin goto 1 end else 1: writeln")), "4:25: goto 1 jumps into a structured statement")
+    // Out of a structured statement, and back to an enclosing one, are allowed.
+    assert_eq(errs(prog("label 1, 2;", "1: while true do begin goto 2; goto 1 end; 2:")), "ok")
+    assert_eq(errs(prog("label 1;", "while true do begin goto 1; 1: writeln end")), "ok")
+    // A goto out of a procedure lands on a statement of its block's statement part.
+    assert_eq(errs(prog("label 1; procedure p; begin goto 1 end;", "p; 1:")), "ok")
+    assert_eq(errs(prog("label 1; procedure p; begin goto 1 end;", "p; begin 1: end")), "2:34: goto 1 jumps into a structured statement of the block declaring the label")
+
+@test
+err_labels_are_declared_defined_once_and_used_rightly()
+    assert_eq(errs(prog("", "goto 7")), "4:6: label 7 is not declared")
+    assert_eq(errs(prog("label 7;", "7: writeln; 7: writeln")), "4:13: label 7 prefixes more than one statement")
+    assert_eq(errs(prog("label 7;", "7: 7: writeln")), "4:4: a statement expected, found '7'")
+    assert_eq(errs(prog("label 7;", "goto 7")), "4:6: label 7 prefixes no statement of its block")
+    assert_eq(errs(prog("label 7;", "")), "ok")
+    assert_eq(errs(prog("label 7; procedure p; begin 7: end;", "")), "2:29: label 7 is not declared in this block")
+
+@test
+err_declarations()
+    assert_eq(errs(prog("procedure p; forward;", "")), "2:11: 'p' is declared forward but its block is never given")
+    assert_eq(errs(prog("procedure p(i: integer); forward; procedure p(i: integer); begin end;", "")), "2:46: the parameters of 'p' were given in its forward declaration")
+    assert_eq(errs(prog("type t = record a: integer; a: char end;", "")), "2:29: the field 'a' is declared twice in this record")
+    assert_eq(errs(prog("var s: set of integer;", "")), "2:15: a set's base type must lie within 0..255; integer does not")
+    assert_eq(errs(prog("var a: array [integer] of char;", "")), "2:15: this array is larger than 32767 bytes")
+    assert_eq(errs(prog("var a: array [real] of char;", "")), "2:15: an index type is an ordinal type, not real")
+    assert_eq(errs(prog("type p = ^q;", "")), "2:11: 'q' is not declared")
+    assert_eq(errs(prog("type p = ^q; q = integer;", "")), "ok")
+    assert_eq(errs(prog("var f: text;", "")), "2:8: file variables other than input and output are not supported yet")
+    assert_eq(errs("program t;\nbegin end.\n"), "1:10: '(' expected, found ';': the program heading lists the files the program uses, as in 'program hello(output);'")
+    assert_eq(errs("program t(f);\nbegin end.\n"), "1:11: 'f' is an external file; files other than input and output are not supported yet")
+    assert_eq(errs("program t(input);\nbegin writeln end.\n"), "2:7: 'output' is not a program parameter; list it in the program heading")
+    assert_eq(errs("program t(output);\nbegin end\n"), "3:1: '.' expected at the end of the program, found the end of the program")
+
+@test
+err_statements()
+    assert_eq(errs(prog("var i: integer;", "for i := 1 to 3 do i := 2")), "4:25: a for statement's control variable 'i' cannot be assigned in its body")
+    assert_eq(errs(prog("var r: real;", "for r := 1 to 3 do")), "4:5: a for statement's control variable is a variable of an ordinal type, not a variable parameter or a field")
+    assert_eq(errs(prog("var i: integer;", "case i of 1: ; 1: end")), "4:16: the case label 1 occurs twice")
+    assert_eq(errs(prog("var i: integer;", "case i of 'a': end")), "4:11: the case label is char, but the selector is integer")
+    assert_eq(errs(prog("var i: integer;", "with i do")), "4:6: a with statement names a record variable, not integer")
+    assert_eq(errs(prog("var i: integer;", "i := 1 i := 2")), "4:8: ';' or 'end' expected, found 'i'")
+    assert_eq(errs(prog("var i: integer;", "read(i, 3)")), "4:9: read takes variables")
+    assert_eq(errs(prog("var b: boolean;", "read(b)")), "4:6: read reads a char, an integer or a real, not boolean")
+    assert_eq(errs(prog("var i: integer;", "writeln(i:1:2)")), "4:12: only a real is written with a fraction length")
+    assert_eq(errs(prog("type e = (a, b);", "writeln(a)")), "4:9: write writes a char, an integer, a boolean, a real or a string, not e")
+    assert_eq(errs(prog("var p: ^integer;", "new(p, 1)")), "4:8: the record has no variant part for this tag")
+    assert_eq(errs(prog("", "reset(input)")), "4:1: 'reset' applies to files other than input and output, which are not supported yet")
+
+@test
+err_procedure_parameters_have_value_parameters_only()
+    val d = "procedure call(procedure q); begin q end; procedure v(var i: integer); begin end; procedure ok(i: integer); begin end;"
+
+    assert_eq(errs(prog(d, "call(v)")), "4:6: 'v' has a parameter that is not a value parameter, so it cannot be passed as a parameter")
+    assert_eq(errs(prog(d, "call(ok)")), "ok")
+    assert_eq(errs(prog(d, "call(writeln)")), "4:6: the standard procedure 'writeln' cannot be passed as a parameter")

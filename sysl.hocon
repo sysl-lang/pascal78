@@ -4,11 +4,15 @@
 // - **`pcode/`**, the library `pcode` (module `sh.sysl.pascal78.pcode`): the p-machine's opcodes,
 //   services and traps as tables, the code file (`docs/pcode.md` § 8) written and read, the textual
 //   assembler and the disassembler. Its commands are `bin/p78as.sysl` and `bin/p78dis.sysl`.
+// - **`compiler/`**, the library `compiler` (module `sh.sysl.pascal78.compiler`): the Report's Pascal
+//   compiled in one pass to p-code text, which `pcode`'s assembler makes a code file. Its command is
+//   `bin/p78c.sysl`: `p78c prog.pas [-o prog.p78] [-S]`.
 // - **`pmachine/`**, the library `pmachine` (module `sh.sysl.pascal78.pmachine`): the Mac interpreter —
 //   a code file executed over a 64 KB data space, with the console services served from a reader and a
-//   writer. Its command is `bin/p78run.sysl`: `p78run prog.p78`, or `p78run prog.pa` to assemble
-//   first. Its tests include the conformance programs under `tests/pcode/`, which Bitty Pascal's
-//   interpreter will run too.
+//   writer. Its command is `bin/p78run.sysl`: `p78run prog.p78`, `p78run prog.pa` to assemble
+//   first, or `p78run prog.pas` to compile first. Its tests include the conformance programs under
+//   `tests/pcode/`, which Bitty Pascal's interpreter will run too, and the Pascal programs under
+//   `tests/pascal/`, compiled and run end to end.
 //
 //     sysl test .
 

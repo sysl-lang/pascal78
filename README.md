@@ -10,6 +10,41 @@ code segments — but its instruction set, frames and code file are this project
 8-bit machine with 56 K: [`docs/pcode.md`](docs/pcode.md) specifies it, precisely enough that two
 independent interpreters agree bit for bit.
 
+## Try it
+
+On the Mac, with [sysl](https://github.com/sysl-lang/sysl) installed, build the interpreter (which
+compiles Pascal itself) and the compiler from the repository's root:
+
+```
+cd pmachine && sysl build . && cd ..
+cd compiler && sysl build . && cd ..
+```
+
+Then run a program — `p78run` compiles a `.pas` before running it, reading the console from stdin:
+
+```
+pmachine/p78run tests/pascal/queens.pas
+pmachine/p78run tests/pascal/calc.pas < tests/pascal/calc.in
+```
+
+or compile it to a code file and run that (`-S` writes the p-code text instead, as `prog.pa`):
+
+```
+compiler/p78c tests/pascal/hanoi.pas -o hanoi.p78
+pmachine/p78run hanoi.p78
+```
+
+A compile error is printed as `file:line:col: message` and exits 1; a run-time error ends the
+program with a trap report (`p-machine trap: RANGE at …`) and exits 2.
+
+The language is the Report's, with the choices it leaves to an implementation made as follows:
+integers are 16 bits (`maxint` is 32767), reals are IEEE binary32, a set's elements lie in 0..255,
+identifiers and word symbols may be written in either case and every character of a name counts,
+`write` with no field width gives a char 1 column, an integer as many as its digits, a boolean 5, a
+real 13 (`-1.234568E+03`) and a string its length, `page` writes a form feed, and a program lists
+`input` and `output` in its heading when it uses them. Files other than `input` and `output` are
+not supported yet.
+
 ## The plan
 
 1. **The p-machine on the Mac**, in sysl: a textual p-code assembler and disassembler, and an
@@ -28,8 +63,10 @@ A sysl workspace:
 | Directory | What it is |
 | --- | --- |
 | `pcode/` | the p-code as data — opcodes, the code file written and read — with the assembler and disassembler; `bin/p78as.sysl` (`p78as in.pa [-o out.p78]`) and `bin/p78dis.sysl` |
-| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78`, or `prog.pa` to assemble first) |
+| `compiler/` | the Pascal compiler; `bin/p78c.sysl` (`p78c prog.pas [-o out.p78] [-S]`) |
+| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78`, `prog.pa` to assemble first, or `prog.pas` to compile first) |
 | `tests/pcode/` | the conformance programs: p-code text, with the output each must produce |
+| `tests/pascal/` | Pascal programs, with their input, the output each must produce and the trap it must end with, compiled and run end to end |
 | `docs/` | the p-machine's specification |
 
 ```
