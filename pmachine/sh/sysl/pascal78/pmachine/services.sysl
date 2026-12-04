@@ -20,6 +20,7 @@ val RDR: u8 = 9
 val RLN: u8 = 10
 val SEOF: u8 = 11
 val SEOL: u8 = 12
+val PKC: u8 = 13
 val SQT: u8 = 16
 val SIN: u8 = 17
 val COS: u8 = 18
@@ -211,6 +212,12 @@ impl Machine
             self.take()
         elif n == SEOF then self.push_bool(self.peek() == -1)
         elif n == SEOL then self.push_bool(self.peek() == -1 || self.peek() == LF)
+        elif n == PKC
+            val c = self.peek()
+
+            if c == -1 then return Err(EOF)
+
+            self.push(u16(if c == LF then int(u8(' ')) else c))
         elif n == SQT
             val x = self.pop_real()
 

@@ -1,0 +1,564 @@
+module sh.sysl.pascal78.compiler
+
+// The standard procedures and functions (the Report's chapter 10 and its appendix A) on the console
+// files `input` and `output`. Files other than those two wait for the file services, so `reset`,
+// `rewrite` and a file other than `input` or `output` are refused.
+
+impl Compiler
+    need_input(self, pos: usize) -> Result[unit, CError]
+        if !self.has_input then return fail(pos, "'input' is not a program parameter; list it in the program heading")
+
+        Ok(())
+
+    need_output(self, pos: usize) -> Result[unit, CError]
+        if !self.has_output then return fail(pos, "'output' is not a program parameter; list it in the program heading")
+
+        Ok(())
+
+    // The standard file the identifier at the cursor names, consumed: `F_INPUT`, `F_OUTPUT`, or 0
+    // when it does not name a file (and nothing is consumed).
+    file_at(*self) -> Result[int, CError]
+        val t = self.tok()
+
+        if t.kind != TIdent then return Ok(0)
+
+        self.lookup(t.text) match
+            Some(f) ->
+                val s = self.syms[usize(f.sym)]
+
+                if f.field < 0 && s.kind == SVar && s.ty == T_TEXT && self.toks[self.at + 1].text != "^"
+                    self.next()
+                    return Ok(s.proc)
+
+                if f.field < 0 && s.kind == SVar && s.ty >= 0 && self.kind(s.ty) == KFile
+                    return fail(t.pos, "files other than input and output are not supported yet")
+            None -> ()
+
+        Ok(0)
+
+    // `(input)` or `(output)` as the whole parameter list, or none: the file named, or `dflt`.
+    file_param(*self, dflt: int, what: string) -> Result[int, CError]
+        if !self.accept("(") then return Ok(dflt)
+
+        val p = self.pos()
+        val f = self.file_at()?
+
+        if f == 0 then return fail(p, s"$what takes a file")
+
+        self.expect(")")?
+        Ok(f)
+
+    std_proc(*self, id: int, pos: usize) -> Result[unit, CError]
+        if id == SP_READ || id == SP_READLN then return self.std_read(id == SP_READLN, pos)
+        if id == SP_WRITE || id == SP_WRITELN then return self.std_write(id == SP_WRITELN, pos)
+        if id == SP_NEW || id == SP_DISPOSE then return self.std_new(id == SP_NEW)
+        if id == SP_PACK then return self.std_pack()
+        if id == SP_UNPACK then return self.std_unpack()
+
+        if id == SP_RESET || id == SP_REWRITE
+            return fail(pos, s"'${if id == SP_RESET then "reset" else "rewrite"}' applies to files other than input and output, which are not supported yet")
+
+        if id == SP_PAGE
+            if self.file_param(F_OUTPUT, "page")? != F_OUTPUT then return fail(pos, "page applies to output")
+
+            self.need_output(pos)?
+            self.emit("LDCB 12")
+            self.emit("LDCB 1")
+            self.emit("CSP WRC")
+            return Ok(())
+
+        if !self.is("(") then return fail(self.pos(), s"'(' and a file expected${self.found()}")
+
+        val f = self.file_param(0, if id == SP_GET then "get" else "put")?
+
+        if id == SP_GET
+            if f != F_INPUT then return fail(pos, "get applies to input")
+
+            self.need_input(pos)?
+            self.emit("CSP RDC")
+            self.emit("DRP")
+        else
+            if f != F_OUTPUT then return fail(pos, "put applies to output")
+
+            self.need_output(pos)?
+            self.emit(s"LDG ${self.outbuf}")
+            self.emit("LDCB 1")
+            self.emit("CSP WRC")
+
+        Ok(())
+    end std_proc
+
+    // `read(v, …)` and `readln[(v, …)]`, from input.
+    std_read(*self, ln: bool, pos: usize) -> Result[unit, CError]
+        self.need_input(pos)?
+
+        var n = 0
+
+        if self.accept("(")
+            var first = true
+
+            loop
+                val p = self.pos()
+
+                if first
+                    val f = self.file_at()?
+
+                    if f == F_OUTPUT then return fail(p, "output cannot be read")
+
+                    if f == F_INPUT
+                        first = false
+
+                        if !self.accept(",") then break
+
+                        continue
+
+                first = false
+                self.read_one()?
+                n += 1
+
+                if !self.accept(",") then break
+
+            self.expect(")")?
+
+        if ln then self.emit("CSP RLN") elif n == 0 then return fail(pos, "read takes at least one variable")
+
+        Ok(())
+    end std_read
+
+    // One variable read: a char, an integer or a real, and a subrange of those checked.
+    read_one(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val t = self.tok()
+        val ok = t.kind == TIdent && self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
+
+        if !ok then return fail(p, "read takes variables")
+
+        val d = self.designator()?
+
+        if d.sym >= 0
+            for v in self.fors
+                if v == d.sym then return fail(p, "a for statement's control variable cannot be read in its body")
+
+        val h = self.host(d.ty)
+        val svc = if h == T_CHAR then "RDC" elif h == T_INT then "RDI" elif d.ty == T_REAL then "RDR" else ""
+
+        if svc == "" then return fail(p, s"read reads a char, an integer or a real, not ${self.type_name(d.ty)}")
+
+        if self.simple_store(d)
+            self.emit(s"CSP $svc")
+
+            if h != T_REAL && self.needs_check(d.ty, h) then self.range_check(d.ty)
+
+            self.frame_op("ST", d.level, d.off, d.fix)
+        else
+            self.addr(d)
+            self.emit(s"CSP $svc")
+
+            if d.ty != T_REAL && self.needs_check(d.ty, h) then self.range_check(d.ty)
+
+            self.store_through(d)
+
+        Ok(())
+    end read_one
+
+    // `write(e, …)` and `writeln[(e, …)]`, to output.
+    std_write(*self, ln: bool, pos: usize) -> Result[unit, CError]
+        self.need_output(pos)?
+
+        var n = 0
+
+        if self.accept("(")
+            var first = true
+
+            loop
+                val p = self.pos()
+
+                if first
+                    val f = self.file_at()?
+
+                    if f == F_INPUT then return fail(p, "input cannot be written")
+
+                    if f == F_OUTPUT
+                        first = false
+
+                        if !self.accept(",") then break
+
+                        continue
+
+                first = false
+                self.write_one()?
+                n += 1
+
+                if !self.accept(",") then break
+
+            self.expect(")")?
+
+        if ln then self.emit("CSP WLN") elif n == 0 then return fail(pos, "write takes at least one value")
+
+        Ok(())
+    end std_write
+
+    // A field width or a fraction length: an integer expression after `:`, loaded; or `dflt`.
+    width(*self, dflt: int) -> Result[unit, CError]
+        if !self.accept(":")
+            self.push_int(dflt)
+            return Ok(())
+
+        val p = self.pos()
+        val w = self.expression()?
+
+        if !self.is_int(w.ty) then return fail(p, s"a field width is an integer, not ${self.type_name(w.ty)}")
+
+        self.load(w)
+        Ok(())
+
+    // One value written, with its field width and, for a real, its fraction length. The default
+    // widths: a char 1, an integer as many as its digits and sign take, a boolean 5, a real 13, a
+    // string its length.
+    write_one(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val e = self.expression()?
+        val t = e.ty
+        val h = self.host(t)
+
+        if h == T_CHAR
+            self.load(e)
+            self.width(1)?
+            self.emit("CSP WRC")
+        elif h == T_INT
+            self.load(e)
+            self.width(1)?
+            self.emit("CSP WRI")
+        elif h == T_BOOL
+            self.load(e)
+            self.width(5)?
+            self.emit("CSP WRB")
+        elif t == T_REAL
+            self.load(e)
+
+            if self.is(":")
+                self.width(13)?
+
+                if self.is(":")
+                    self.width(0)?
+                    self.emit("CSP WRF")
+                else
+                    self.emit("CSP WRR")
+            else
+                self.push_int(13)
+                self.emit("CSP WRR")
+        elif self.is_string(t)
+            val n = self.str_len(t)
+
+            self.load(e)
+            self.push_int(n)
+            self.width(n)?
+            self.emit("CSP WRS")
+        else
+            return fail(p, s"write writes a char, an integer, a boolean, a real or a string, not ${self.type_name(t)}")
+
+        if self.is(":") then return fail(self.pos(), "only a real is written with a fraction length")
+
+        Ok(())
+    end write_one
+
+    // `new(p {, tag})` and `dispose(p {, tag})`: the block's size is the record's with the variants
+    // the tags select.
+    std_new(*self, is_new: bool) -> Result[unit, CError]
+        self.expect("(")?
+
+        val p = self.pos()
+        val t = self.tok()
+        val ok = t.kind == TIdent && self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
+
+        if !ok then return fail(p, s"${if is_new then "new" else "dispose"} takes a pointer variable")
+
+        val d = self.designator()?
+
+        if self.kind(d.ty) != KPtr then return fail(p, s"${if is_new then "new" else "dispose"} takes a pointer variable, not ${self.type_name(d.ty)}")
+
+        val target = self.ty(d.ty).elem
+        var size = self.size(target)
+        var part = if self.kind(target) == KRecord then self.ty(target).variant else -1
+
+        while self.accept(",")
+            val cp = self.pos()
+            val c = self.ord_constant()?
+
+            if part < 0 then return fail(cp, "the record has no variant part for this tag")
+
+            val vp = self.parts[usize(part)]
+
+            if !self.compatible(c.ty, vp.tag) then return fail(cp, "the tag is not of the variant part's tag type")
+
+            var found = false
+
+            for v in vp.variants
+                for l in v.labels
+                    if l == c.ival && !found
+                        size = v.size
+                        part = v.sub
+                        found = true
+
+            if !found then return fail(cp, s"no variant has the label ${c.ival}")
+
+        self.expect(")")?
+        self.addr(d)
+        self.emit(s"${if is_new then "NEW" else "DSP"} ${if size < 1 then 1 else size}")
+        Ok(())
+    end std_new
+
+    // An array variable at the cursor, for pack and unpack, with its address pushed.
+    array_arg(*self, packed: bool, what: string) -> Result[Item, CError]
+        val p = self.pos()
+        val d = self.designator()?
+
+        if self.kind(d.ty) != KArray || self.ty(d.ty).packed != packed
+            return fail(p, s"$what is ${if packed then "a packed" else "an unpacked"} array, not ${self.type_name(d.ty)}")
+
+        self.addr(d)
+        Ok(d)
+
+    // With a's element `i` and z's first element's addresses in `ta` and `tz`: the copy of every
+    // element of z between them, in the direction `pack` gives.
+    copy_loop(*self, a: Item, z: Item, ta: int, tz: int, pack: bool)
+        val elem = self.ty(a.ty).elem
+        val n = self.ty(self.ty(z.ty).index).hi - self.ty(self.ty(z.ty).index).lo + 1
+        val esize = self.size(elem)
+
+        if !self.byteable(elem)
+            // The packed array holds its elements as the unpacked one does: one move.
+            self.emit(s"LDL ${if pack then tz else ta}")
+            self.emit(s"LDL ${if pack then ta else tz}")
+            self.emit(s"MOV ${n * esize}")
+            return
+
+        val tn = self.alloc(2)
+        val l_top = self.new_label()
+
+        self.push_int(n)
+        self.emit(s"STL $tn")
+        self.place(l_top)
+
+        if pack
+            self.emit(s"LDL $tz")
+            self.emit(s"LDL $ta")
+            self.emit("IND 0")
+            self.emit("STB")
+        else
+            self.emit(s"LDL $ta")
+            self.emit(s"LDL $tz")
+            self.emit("LDB")
+            self.emit("STO")
+
+        self.emit(s"LDL $ta")
+        self.emit(s"INCA $esize")
+        self.emit(s"STL $ta")
+        self.emit(s"LDL $tz")
+        self.emit("INCA 1")
+        self.emit(s"STL $tz")
+        self.emit(s"LDL $tn")
+        self.emit("DECI 1")
+        self.emit("DUP")
+        self.emit(s"STL $tn")
+        self.emit("LDCB 0")
+        self.emit("GRTI")
+        self.emit(s"FJP ${l_top}_end")
+        self.emit(s"UJP $l_top")
+        self.place(s"${l_top}_end")
+    end copy_loop
+
+    // With a's address on the stack and `i` at the cursor: the address of a[i], checked so that z's
+    // whole length fits from there, stored in a new temporary.
+    index_from(*self, a: Item, z: Item, p: usize) -> Result[int, CError]
+        val at = self.ty(a.ty)
+        val ix = self.ty(at.index)
+        val zi = self.ty(self.ty(z.ty).index)
+        val n = zi.hi - zi.lo + 1
+
+        if self.ty(z.ty).elem != at.elem then return fail(p, "pack and unpack take arrays of the same element type")
+        if ix.hi - ix.lo + 1 < n then return fail(p, "the unpacked array is shorter than the packed one")
+
+        val ip = self.pos()
+        val i = self.expression()?
+
+        if !self.compatible(at.index, i.ty) then return fail(ip, s"the index is ${self.type_name(i.ty)}, but the array's index type is ${self.type_name(at.index)}")
+
+        self.load(i)
+        self.emit(s"CHK ${ix.lo} ${ix.hi - n + 1}")
+        self.push_int(ix.lo)
+        self.emit("SBI")
+        self.emit(s"IXA ${self.size(at.elem)}")
+
+        val ta = self.alloc(2)
+
+        self.emit(s"STL $ta")
+        Ok(ta)
+
+    // `pack(a, i, z)`: z[j] := a[j - lo(z) + i] for every index j of z.
+    std_pack(*self) -> Result[unit, CError]
+        self.expect("(")?
+
+        val p = self.pos()
+        val a = self.array_arg(false, "pack's first parameter")?
+
+        self.expect(",")?
+
+        // The index needs z's length, so z is read first and its address kept.
+        val save = self.at
+
+        self.skip_expression()
+        self.expect(",")?
+
+        val z =self.array_arg(true, "pack's third parameter")?
+        val tz = self.alloc(2)
+
+        self.emit(s"STL $tz")
+        self.expect(")")?
+
+        val end_at = self.at
+
+        self.at = save
+
+        val ta = self.index_from(a, z, p)?
+
+        self.at = end_at
+        self.copy_loop(a, z, ta, tz, true)
+        Ok(())
+    end std_pack
+
+    // `unpack(z, a, i)`: a[j - lo(z) + i] := z[j] for every index j of z.
+    std_unpack(*self) -> Result[unit, CError]
+        self.expect("(")?
+
+        val z = self.array_arg(true, "unpack's first parameter")?
+        val tz = self.alloc(2)
+
+        self.emit(s"STL $tz")
+        self.expect(",")?
+
+        val p = self.pos()
+        val a = self.array_arg(false, "unpack's second parameter")?
+
+        self.expect(",")?
+
+        val ta = self.index_from(a, z, p)?
+
+        self.expect(")")?
+        self.copy_loop(a, z, ta, tz, false)
+        Ok(())
+
+    // Steps over one expression without compiling it: to the next `,` or `)` at its own nesting.
+    skip_expression(*self)
+        var depth = 0
+
+        loop
+            val t = self.tok()
+
+            if t.kind == TEof then return
+            if t.kind == TSym && (t.text == "(" || t.text == "[") then depth += 1
+
+            if t.kind == TSym && (t.text == ")" || t.text == "]")
+                if depth == 0 then return
+
+                depth -= 1
+
+            if t.kind == TSym && t.text == "," && depth == 0 then return
+
+            self.next()
+
+    // A standard function's call, its name read.
+    std_func(*self, id: int, pos: usize) -> Result[Item, CError]
+        if id == SF_EOF || id == SF_EOLN
+            if self.file_param(F_INPUT, if id == SF_EOF then "eof" else "eoln")? != F_INPUT then return fail(pos, "eof and eoln apply to input")
+
+            self.need_input(pos)?
+            self.emit(if id == SF_EOF then "CSP EOF" else "CSP EOL")
+            return Ok(Item(MStack, T_BOOL))
+
+        self.expect("(")?
+
+        val p = self.pos()
+        val e = self.expression()?
+
+        self.expect(")")?
+
+        val t = e.ty
+        val h = self.host(t)
+
+        if id == SF_ABS || id == SF_SQR
+            if h == T_INT
+                self.load(e)
+                self.emit(if id == SF_ABS then "ABI" else "SQI")
+                return Ok(Item(MStack, T_INT))
+
+            if t == T_REAL
+                self.load(e)
+                self.emit(if id == SF_ABS then "ABR" else "SQR")
+                return Ok(Item(MStack, T_REAL))
+
+            return fail(p, s"${if id == SF_ABS then "abs" else "sqr"} takes an integer or a real, not ${self.type_name(t)}")
+
+        if id == SF_ODD
+            if h != T_INT then return fail(p, s"odd takes an integer, not ${self.type_name(t)}")
+
+            self.load(e)
+            self.emit("ODD")
+            return Ok(Item(MStack, T_BOOL))
+
+        if id == SF_SUCC || id == SF_PRED
+            if !self.is_ordinal(t) then return fail(p, s"${if id == SF_SUCC then "succ" else "pred"} takes an ordinal, not ${self.type_name(t)}")
+
+            val r = self.ty(h)
+
+            if e.mode == MConst
+                val v = if id == SF_SUCC then e.ival + 1 else e.ival - 1
+
+                if v < r.lo || v > r.hi then return fail(p, s"${if id == SF_SUCC then "succ" else "pred"} of this constant is outside ${self.type_name(h)}")
+
+                return Ok(Item(MConst, h, ival = v))
+
+            self.load(e)
+            self.emit(if id == SF_SUCC then "INCI 1" else "DECI 1")
+
+            if h != T_INT then self.range_check(h)
+
+            return Ok(Item(MStack, h))
+
+        if id == SF_ORD
+            if !self.is_ordinal(t) then return fail(p, s"ord takes an ordinal, not ${self.type_name(t)}")
+
+            if e.mode == MConst then return Ok(Item(MConst, T_INT, ival = e.ival))
+
+            self.load(e)
+            return Ok(Item(MStack, T_INT))
+
+        if id == SF_CHR
+            if h != T_INT then return fail(p, s"chr takes an integer, not ${self.type_name(t)}")
+
+            if e.mode == MConst
+                if e.ival < 0 || e.ival > 255 then return fail(p, s"chr(${e.ival}) is outside the characters 0..255")
+
+                return Ok(Item(MConst, T_CHAR, ival = e.ival))
+
+            self.load(e)
+            self.emit("CHK 0 255")
+            return Ok(Item(MStack, T_CHAR))
+
+        // The rest take a number, an integer made real.
+        if !self.is_num(t) then return fail(p, s"this function takes a number, not ${self.type_name(t)}")
+
+        self.load(e)
+
+        if t != T_REAL then self.emit("FLT")
+
+        if id == SF_TRUNC || id == SF_ROUND
+            self.emit(if id == SF_TRUNC then "TNC" else "RND")
+            return Ok(Item(MStack, T_INT))
+
+        val svc = if id == SF_SIN then "SIN" elif id == SF_COS then "COS" elif id == SF_EXP then "EXP" elif id == SF_LN then "LN" elif id == SF_SQRT then "SQT" else "ATN"
+
+        self.emit(s"CSP $svc")
+        Ok(Item(MStack, T_REAL))
+    end std_func
+end Compiler

@@ -142,7 +142,7 @@ ctl_traps_report_where_they_happened()
     assert_eq(trap_name(18), "DISPOSE")
     assert_eq(shows(".byte 0xFF"), "!OPCODE")
     assert_eq(s"${ran(".byte 0x11").trap().unwrap()}", "p-machine trap: OPCODE at segment 0 proc 1 pc 0x0000 op 0x11")
-    assert_eq(shows("CSP 13"), "!SERVICE")
+    assert_eq(shows("CSP 14"), "!SERVICE")
     assert_eq(shows("CSP 99"), "!SERVICE")
     // Running off the end of the code.
     assert_eq(shown(ran_src(".proc main 1 0 0 | NOP", "")), "!OPCODE")

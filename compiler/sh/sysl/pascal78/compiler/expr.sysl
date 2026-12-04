@@ -1,0 +1,670 @@
+module sh.sysl.pascal78.compiler
+
+// Expressions and variables (the Report's chapters 7 and 8): designators with their selectors, the
+// four levels of operators, set constructors, and calls of declared procedures and functions.
+//
+// An operand is an `Item` until it is needed: a constant or a variable at a frame offset generates
+// nothing until it is loaded, so an array indexed by a constant becomes a fixed offset and a store to
+// a word variable needs no address. Anything else is generated as it is parsed, and a binary operator
+// loads its left operand before its right one is parsed, so the stack is always in order.
+
+import sysl.buf.{Buf, buf}
+
+impl Compiler
+    // ---- loading and storing ----------------------------------------------------------------
+
+    // Generates the value of `it` on the stack: a word, a real's two words, a set's sixteen, or for an
+    // array or a record its address.
+    load(*self, it: Item)
+        val t = it.ty
+
+        it.mode match
+            MStack -> ()
+            MConst ->
+                if t == T_REAL
+                    self.emit(f"LDCR 0x${it.rval.bits()}%08X")
+                elif t == T_NIL
+                    self.emit("LDCN")
+                elif self.is_string(t)
+                    self.emit(s"LCA ${self.string_const(it.sval)}")
+                else
+                    self.push_int(it.ival)
+            MVar ->
+                if self.is_word(t) && !it.byte
+                    self.frame_op("LD", it.level, it.off, it.fix)
+                else
+                    self.frame_op("LA", it.level, it.off, it.fix)
+                    self.load_through(it)
+            MAddr ->
+                if self.is_word(t) && !it.byte
+                    self.emit(s"IND ${it.off}")
+                else
+                    if it.off != 0 then self.emit(s"INCA ${it.off}")
+
+                    self.load_through(it)
+
+    // With the address of `it` on the stack, its value.
+    load_through(*self, it: Item)
+        val t = it.ty
+
+        if it.byte then self.emit("LDB")
+        elif self.is_word(t) then self.emit("IND 0")
+        elif t == T_REAL then self.emit("LDM 2")
+        elif self.kind(t) == KSet then self.emit(s"LDS ${self.set_bytes(t)}")
+
+    // Generates the address of the variable `it`.
+    addr(*self, it: Item)
+        it.mode match
+            MVar -> self.frame_op("LA", it.level, it.off, it.fix)
+            MAddr -> if it.off != 0 then self.emit(s"INCA ${it.off}")
+            MConst -> self.emit(s"LCA ${self.string_const(it.sval)}")
+            MStack -> ()
+
+    // Whether `dest` is stored with one instruction and no address: a word at a frame offset.
+    simple_store(self, dest: Item) -> bool = dest.mode == MVar && self.is_word(dest.ty) && !dest.byte
+
+    // With `dest`'s address and then the value on the stack, the store.
+    store_through(*self, dest: Item)
+        val t = dest.ty
+
+        if dest.byte then self.emit("STB")
+        elif self.is_word(t) then self.emit("STO")
+        elif t == T_REAL then self.emit("STM 2")
+        elif self.kind(t) == KSet then self.emit(s"STS ${self.set_bytes(t)}")
+        else self.emit(s"MOV ${self.size(t)}")
+
+    // Whether a value of ordinal type `src` may lie outside ordinal type `target`.
+    needs_check(self, target: int, src: int) -> bool
+        val a = self.ty(target)
+        val b = self.ty(src)
+
+        b.lo < a.lo || b.hi > a.hi
+
+    range_check(*self, target: int)
+        val a = self.ty(target)
+
+        self.emit(s"CHK ${a.lo} ${a.hi}")
+
+    // Loads `e` as a value of type `target`: the Report's assignment compatibility, with an integer
+    // made real and a value checked against a subrange.
+    coerce(*self, target: int, e: Item, pos: usize) -> Result[unit, CError]
+        val t = e.ty
+        val bad: Result[unit, CError] = fail(pos,s"${self.type_name(t)} is not assignment compatible with ${self.type_name(target)}")
+
+        if target == T_REAL
+            if !self.is_num(t) then return bad
+
+            self.load(e)
+
+            if t != T_REAL then self.emit("FLT")
+        elif self.is_ordinal(target)
+            if !self.compatible(target, t) then return bad
+
+            val r = self.ty(target)
+
+            if e.mode == MConst
+                if e.ival < r.lo || e.ival > r.hi then return fail(pos, s"the constant ${e.ival} is outside the range ${r.lo}..${r.hi} of ${self.type_name(target)}")
+
+                self.load(e)
+            else
+                self.load(e)
+
+                if self.needs_check(target, t) then self.range_check(target)
+        elif !self.compatible(target, t)
+            return bad
+        else
+            val k = self.kind(target)
+
+            if (k == KArray || k == KRecord) && !self.is_string(target) && t != target then return bad
+
+            self.load(e)
+
+        Ok(())
+    end coerce
+
+    // ---- designators ------------------------------------------------------------------------
+
+    // A variable at the cursor: an identifier, then any selectors.
+    designator(*self) -> Result[Item, CError]
+        val t = self.tok()
+        val f = self.find(t.text, t.pos)?
+
+        self.next()
+
+        var it = if f.field >= 0
+            val w = self.syms[usize(f.sym)]
+            val fl = self.types[usize(w.ty)].fields[usize(f.field)]
+
+            if w.indirect
+                self.frame_op("LD", w.level, w.off, w.fix)
+                Item(MAddr, fl.ty, off = fl.off, byte = fl.byte)
+            else
+                Item(MVar, fl.ty, level = w.level, off = w.off + fl.off, fix = w.fix, byte = fl.byte)
+        else
+            val s = self.syms[usize(f.sym)]
+
+            if s.kind != SVar then return fail(t.pos, s"'${t.text}' is not a variable")
+
+            if s.ty == T_TEXT && s.proc == F_OUTPUT
+                if !self.is("^") then return fail(t.pos, "a file is not a value; 'output^' is its buffer variable")
+
+                self.next()
+                self.need_output(t.pos)?
+                return Ok(Item(MVar, T_CHAR, level = 1, off = self.outbuf))
+
+            if s.ty == T_TEXT && s.proc == F_INPUT
+                return fail(t.pos, "'input' and 'input^' can only be read")
+
+            if s.indirect
+                self.frame_op("LD", s.level, s.off, s.fix)
+                Item(MAddr, s.ty)
+            else
+                Item(MVar, s.ty, level = s.level, off = s.off, fix = s.fix, sym = f.sym)
+
+        loop
+            val p = self.pos()
+
+            if self.accept("[")
+                loop
+                    it = self.index(it, p)?
+
+                    if !self.accept(",") then break
+
+                self.expect("]")?
+            elif self.accept(".")
+                if self.kind(it.ty) != KRecord then return fail(p, s"'.' selects a field of a record, not of ${self.type_name(it.ty)}")
+
+                val fp = self.pos()
+                val name = self.ident()?
+                var found = false
+
+                for fl in self.types[usize(it.ty)].fields
+                    if fl.name == name
+                        it.off += fl.off
+                        it.ty = fl.ty
+                        it.byte = fl.byte
+                        found = true
+                        break
+
+                if !found then return fail(fp, s"the record has no field '$name'")
+
+                it.sym = -1
+            elif self.accept("^")
+                if self.kind(it.ty) != KPtr then return fail(p, s"'^' follows a pointer, not ${self.type_name(it.ty)}")
+
+                val target = self.ty(it.ty).elem
+
+                self.load(it)
+                self.emit("CHKN")
+                it = Item(MAddr, target)
+            else
+                break
+
+        Ok(it)
+    end designator
+
+    // `it[index]`: a constant index is a fixed offset; any other is checked against the bounds and
+    // scaled with `IXA`.
+    index(*self, it: Item, p: usize) -> Result[Item, CError]
+        if self.kind(it.ty) != KArray then return fail(p, s"'[' indexes an array, not ${self.type_name(it.ty)}")
+
+        val a = self.ty(it.ty)
+        val ix = self.ty(a.index)
+        val byte = a.packed && self.byteable(a.elem)
+        val esize = if byte then 1 else self.size(a.elem)
+        val mark = self.code.len()
+
+        self.addr(it)
+
+        val ep = self.pos()
+        val e = self.expression()?
+
+        if !self.compatible(a.index, e.ty) then return fail(ep, s"the index is ${self.type_name(e.ty)}, but the array's index type is ${self.type_name(a.index)}")
+
+        if e.mode == MConst
+            if e.ival < ix.lo || e.ival > ix.hi then return fail(ep, s"the index ${e.ival} is outside the array's bounds ${ix.lo}..${ix.hi}")
+
+            self.code.truncate(mark)
+
+            var r = it
+
+            r.off += (e.ival - ix.lo) * esize
+            r.ty = a.elem
+            r.byte = byte
+            r.sym = -1
+            return Ok(r)
+
+        self.load(e)
+
+        if self.needs_check(a.index, e.ty) then self.range_check(a.index)
+
+        if ix.lo > 0 then self.emit(s"DECI ${ix.lo}")
+        elif ix.lo < 0 && ix.lo > -32768 then self.emit(s"INCI ${-ix.lo}")
+        elif ix.lo < 0
+            self.push_int(ix.lo)
+            self.emit("SBI")
+
+        self.emit(s"IXA $esize")
+        Ok(Item(MAddr, a.elem, byte = byte))
+    end index
+
+    // ---- operators --------------------------------------------------------------------------
+
+    // An expression: a simple expression, or two compared.
+    expression(*self) -> Result[Item, CError]
+        val left = self.simple()?
+        val t = self.tok()
+
+        if t.kind != TSym then return Ok(left)
+
+        val op = t.text
+
+        if op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=" && op != "in" then return Ok(left)
+
+        self.next()
+        self.load(left)
+
+        val rp = self.pos()
+        val right = self.simple()?
+
+        self.load(right)
+
+        val a = left.ty
+        val b = right.ty
+
+        if op == "in"
+            if !self.is_ordinal(a) then return fail(t.pos, s"the left operand of 'in' is an ordinal, not ${self.type_name(a)}")
+            if b < 0 || self.kind(b) != KSet then return fail(rp, s"the right operand of 'in' is a set, not ${self.type_name(b)}")
+
+            val e = self.ty(b).elem
+
+            if e >= 0 && self.host(e) != self.host(a) then return fail(t.pos, s"${self.type_name(a)} is not the base type of ${self.type_name(b)}")
+
+            self.emit("INN")
+            return Ok(Item(MStack, T_BOOL))
+
+        val suffix = if op == "=" then "EQU" elif op == "<>" then "NEQ" elif op == "<" then "LES" elif op == "<=" then "LEQ" elif op == ">" then "GRT" else "GEQ"
+
+        if self.is_num(a) && self.is_num(b) && (a == T_REAL || b == T_REAL)
+            if a != T_REAL then self.emit("FLO")
+            if b != T_REAL then self.emit("FLT")
+
+            self.emit(s"${suffix}R")
+        elif self.is_ordinal(a) && self.is_ordinal(b) && self.compatible(a, b)
+            self.emit(s"${suffix}I")
+        elif self.is_string(a) && self.is_string(b)
+            if self.str_len(a) != self.str_len(b) then return fail(t.pos, s"strings of ${self.str_len(a)} and ${self.str_len(b)} characters cannot be compared")
+
+            self.emit(s"${suffix}M ${self.str_len(a)}")
+        elif a >= 0 && b >= 0 && self.kind(a) == KSet && self.kind(b) == KSet && self.compatible(a, b)
+            if op == "<" || op == ">" then return fail(t.pos, "sets are compared with =, <>, <= and >= only")
+
+            self.emit(s"${suffix}S")
+        elif a >= 0 && b >= 0 && (self.kind(a) == KPtr || a == T_NIL) && self.compatible(a, b)
+            if op != "=" && op != "<>" then return fail(t.pos, "pointers are compared with = and <> only")
+
+            self.emit(s"${suffix}I")
+        else
+            return fail(t.pos, s"${self.type_name(a)} and ${self.type_name(b)} cannot be compared")
+
+        Ok(Item(MStack, T_BOOL))
+    end expression
+
+    // A simple expression: an optional sign, then terms joined by `+`, `-` and `or`.
+    simple(*self) -> Result[Item, CError]
+        val sp = self.pos()
+        var neg = false
+        var signed = false
+
+        if self.is("+") || self.is("-")
+            neg = self.is("-")
+            signed = true
+            self.next()
+
+        var left = self.term()?
+
+        if signed
+            if !self.is_num(left.ty) then return fail(sp, s"a sign applies to a number, not ${self.type_name(left.ty)}")
+
+            if self.is_int(left.ty) && !neg then left.ty = T_INT
+
+            if neg
+                if left.mode == MConst
+                    left.ival = -left.ival
+                    left.rval = -left.rval
+                    left.ty = if left.ty == T_REAL then T_REAL else T_INT
+                else
+                    self.load(left)
+                    self.emit(if left.ty == T_REAL then "NGR" else "NGI")
+                    left = Item(MStack, if left.ty == T_REAL then T_REAL else T_INT)
+
+        loop
+            val t = self.tok()
+
+            if t.kind != TSym || (t.text != "+" && t.text != "-" && t.text != "or") then break
+
+            self.next()
+            self.load(left)
+
+            val rp = self.pos()
+            val right = self.term()?
+            val a = left.ty
+            val b = right.ty
+
+            if t.text == "or"
+                self.load(right)
+
+                if self.host(a) != T_BOOL || self.host(b) != T_BOOL then return fail(t.pos, "the operands of 'or' are boolean")
+
+                self.emit("IOR")
+                left = Item(MStack, T_BOOL)
+            elif self.is_int(a) && self.is_int(b)
+                if right.mode == MConst && right.ival >= 0
+                    self.emit(s"${if t.text == "+" then "INCI" else "DECI"} ${right.ival}")
+                else
+                    self.load(right)
+                    self.emit(if t.text == "+" then "ADI" else "SBI")
+
+                left = Item(MStack, T_INT)
+            elif self.is_num(a) && self.is_num(b)
+                self.load(right)
+
+                if a != T_REAL then self.emit("FLO")
+                if b != T_REAL then self.emit("FLT")
+
+                self.emit(if t.text == "+" then "ADR" else "SBR")
+                left = Item(MStack, T_REAL)
+            elif a >= 0 && b >= 0 && self.kind(a) == KSet && self.kind(b) == KSet
+                self.load(right)
+
+                if !self.compatible(a, b) then return fail(rp, s"${self.type_name(a)} and ${self.type_name(b)} have different base types")
+
+                self.emit(if t.text == "+" then "UNI" else "DIF")
+                left = Item(MStack, if self.ty(a).elem >= 0 then a else b)
+            else
+                return fail(t.pos, s"'${t.text}' cannot combine ${self.type_name(a)} and ${self.type_name(b)}")
+
+        Ok(left)
+    end simple
+
+    // A term: factors joined by `*`, `/`, `div`, `mod` and `and`.
+    term(*self) -> Result[Item, CError]
+        var left = self.factor()?
+
+        loop
+            val t = self.tok()
+
+            if t.kind != TSym then break
+
+            val op = t.text
+
+            if op != "*" && op != "/" && op != "div" && op != "mod" && op != "and" then break
+
+            self.next()
+            self.load(left)
+
+            val right = self.factor()?
+
+            self.load(right)
+
+            val a = left.ty
+            val b = right.ty
+
+            if op == "and"
+                if self.host(a) != T_BOOL || self.host(b) != T_BOOL then return fail(t.pos, "the operands of 'and' are boolean")
+
+                self.emit("AND")
+                left = Item(MStack, T_BOOL)
+            elif op == "div" || op == "mod"
+                if !self.is_int(a) || !self.is_int(b) then return fail(t.pos, s"the operands of '$op' are integers")
+
+                self.emit(if op == "div" then "DVI" else "MODI")
+                left = Item(MStack, T_INT)
+            elif op == "/"
+                if !self.is_num(a) || !self.is_num(b) then return fail(t.pos, "the operands of '/' are numbers")
+
+                if b != T_REAL then self.emit("FLT")
+                if a != T_REAL then self.emit("FLO")
+
+                self.emit("DVR")
+                left = Item(MStack, T_REAL)
+            elif self.is_int(a) && self.is_int(b)
+                self.emit("MPI")
+                left = Item(MStack, T_INT)
+            elif self.is_num(a) && self.is_num(b)
+                if a != T_REAL then self.emit("FLO")
+                if b != T_REAL then self.emit("FLT")
+
+                self.emit("MPR")
+                left = Item(MStack, T_REAL)
+            elif a >= 0 && b >= 0 && self.kind(a) == KSet && self.kind(b) == KSet && self.compatible(a, b)
+                self.emit("INT")
+                left = Item(MStack, if self.ty(a).elem >= 0 then a else b)
+            else
+                return fail(t.pos, s"'*' cannot combine ${self.type_name(a)} and ${self.type_name(b)}")
+
+        Ok(left)
+    end term
+
+    // A factor: a constant, a variable, a function's value, a set, `not` a factor, or a parenthesized
+    // expression.
+    factor(*self) -> Result[Item, CError]
+        val t = self.tok()
+
+        if t.kind == TInt
+            self.next()
+            return Ok(Item(MConst, T_INT, ival = t.ival))
+
+        if t.kind == TReal
+            self.next()
+            return Ok(Item(MConst, T_REAL, rval = t.rval))
+
+        if t.kind == TStr
+            self.next()
+
+            if t.text.bytes.len == 1 then return Ok(Item(MConst, T_CHAR, ival = t.ival))
+
+            return Ok(Item(MConst, self.string_type(int(t.text.bytes.len)), sval = t.text))
+
+        if self.accept("nil") then return Ok(Item(MConst, T_NIL))
+
+        if self.accept("(")
+            val e = self.expression()?
+
+            self.expect(")")?
+            return Ok(e)
+
+        if self.accept("not")
+            val e = self.factor()?
+
+            if self.host(e.ty) != T_BOOL then return fail(t.pos, s"'not' applies to a boolean, not ${self.type_name(e.ty)}")
+
+            self.load(e)
+            self.emit("NOT")
+            return Ok(Item(MStack, T_BOOL))
+
+        if self.accept("[") then return self.set_constructor(t.pos)
+
+        if t.kind != TIdent then return fail(t.pos, s"an expression expected${self.found()}")
+
+        val f = self.find(t.text, t.pos)?
+
+        if f.field >= 0 then return self.designator()
+
+        val s = self.syms[usize(f.sym)]
+
+        s.kind match
+            SConst ->
+                self.next()
+                Ok(Item(MConst, s.ty, ival = s.ival, rval = s.rval, sval = s.sval))
+            SVar ->
+                if s.ty == T_TEXT && s.proc == F_INPUT
+                    self.next()
+
+                    if !self.accept("^") then return fail(t.pos, "a file is not a value; 'input^' is its buffer variable")
+
+                    self.need_input(t.pos)?
+                    self.emit("CSP PKC")
+                    return Ok(Item(MStack, T_CHAR))
+
+                self.designator()
+            SFunc ->
+                self.next()
+                self.call_proc(s.proc, t.pos)
+            SFormalFunc ->
+                self.next()
+                self.call_formal(f.sym, t.pos)
+            SStdFunc ->
+                self.next()
+                self.std_func(s.proc, t.pos)
+            SType -> fail(t.pos, s"'${t.text}' is a type, not a value")
+            else fail(t.pos, s"'${t.text}' is a procedure and has no value")
+    end factor
+
+    // `[ e, e .. e, … ]`, after the `[`.
+    set_constructor(*self, p: usize) -> Result[Item, CError]
+        if self.accept("]")
+            self.emit("LDCB 1")
+            self.emit("LDCB 0")
+            self.emit("SRS")
+            return Ok(Item(MStack, T_EMPTYSET))
+
+        var base = -1
+        var first = true
+
+        loop
+            val ep = self.pos()
+            val e = self.expression()?
+
+            if !self.is_ordinal(e.ty) then return fail(ep, s"a set's elements are ordinals, not ${self.type_name(e.ty)}")
+            if base >= 0 && self.host(base) != self.host(e.ty) then return fail(ep, "a set's elements are all of one type")
+
+            base = e.ty
+            self.load(e)
+
+            if self.accept("..")
+                val hp = self.pos()
+                val h = self.expression()?
+
+                if self.host(h.ty) != self.host(base) then return fail(hp, "the bounds of an element range are of different types")
+
+                self.load(h)
+                self.emit("SRS")
+            else
+                self.emit("SGS")
+
+            if !first then self.emit("UNI")
+
+            first = false
+
+            if !self.accept(",") then break
+
+        self.expect("]")?
+        Ok(Item(MStack, self.set_of(base)))
+    end set_constructor
+
+    // ---- calls ------------------------------------------------------------------------------
+
+    // A call of declared procedure or function `pi`, its actual parameters at the cursor.
+    call_proc(*self, pi: int, pos: usize) -> Result[Item, CError]
+        val pr = self.procs[usize(pi)]
+        val n = pr.params.len()
+        var k: usize = 0
+
+        if self.accept("(")
+            loop
+                if k >= n then return fail(self.pos(), s"'${pr.name}' takes ${counted(n)}, and this is one too many")
+
+                self.actual(pr.params[k])?
+                k += 1
+
+                if !self.accept(",") then break
+
+            self.expect(")")?
+
+        if k != n then return fail(pos, s"'${pr.name}' takes ${counted(n)}, but ${counted(k)} ${if k == 1 then "is" else "are"} given")
+
+        self.emit(s"CALL ${pr.asm}")
+        Ok(Item(MStack, pr.result))
+    end call_proc
+
+    // One actual parameter for formal `prm`.
+    actual(*self, prm: Param) -> Result[unit, CError]
+        val p = self.pos()
+
+        prm.mode match
+            PValue ->
+                val e = self.expression()?
+
+                self.coerce(prm.ty, e, p)
+            PVar ->
+                val t = self.tok()
+                val ok = t.kind == TIdent && self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
+
+                if !ok then return fail(p, s"the actual parameter for variable parameter '${prm.name}' must be a variable")
+
+                val d = self.designator()?
+
+                if d.byte then return fail(p, "a component of a packed variable cannot be a variable parameter")
+
+                if d.ty != prm.ty && !(self.is_string(d.ty) && self.is_string(prm.ty) && self.str_len(d.ty) == self.str_len(prm.ty))
+                    return fail(p, s"the variable is ${self.type_name(d.ty)}, but variable parameter '${prm.name}' is ${self.type_name(prm.ty)}")
+
+                if d.sym >= 0
+                    for v in self.fors
+                        if v == d.sym then return fail(p, "a for statement's control variable cannot be a variable parameter in its body")
+
+                self.addr(d)
+                Ok(())
+            else
+                val name = self.ident()?
+                val f = self.find(name, p)?
+                val s = self.syms[usize(f.sym)]
+                val want_func = prm.mode == PFunc
+
+                if f.field < 0 && (s.kind == SProc || s.kind == SFunc) && (s.kind == SFunc) == want_func
+                    val pr = self.procs[usize(s.proc)]
+
+                    for q in pr.params
+                        if q.mode != PValue then return fail(p, s"'$name' has a parameter that is not a value parameter, so it cannot be passed as a parameter")
+
+                    if want_func && pr.result != prm.ty then return fail(p, s"'$name' returns ${self.type_name(pr.result)}, but '${prm.name}' returns ${self.type_name(prm.ty)}")
+
+                    self.emit(s"LPA ${pr.asm}")
+                    return Ok(())
+
+                if f.field < 0 && ((s.kind == SFormalProc && !want_func) || (s.kind == SFormalFunc && want_func))
+                    if want_func && s.ty != prm.ty then return fail(p, s"'$name' returns ${self.type_name(s.ty)}, but '${prm.name}' returns ${self.type_name(prm.ty)}")
+
+                    self.frame_op("LD", s.level, s.off + 2, s.fix)
+                    self.frame_op("LD", s.level, s.off, s.fix)
+                    return Ok(())
+
+                if s.kind == SStdProc || s.kind == SStdFunc then return fail(p, s"the standard ${if want_func then "function" else "procedure"} '$name' cannot be passed as a parameter")
+
+                fail(p, s"'$name' is not a ${if want_func then "function" else "procedure"}")
+    end actual
+
+    // A call through procedure or function parameter `si`. Its parameters are value parameters of
+    // types the call cannot see, so each actual is passed as its own type.
+    call_formal(*self, si: int, pos: usize) -> Result[Item, CError]
+        val s = self.syms[usize(si)]
+
+        if self.accept("(")
+            loop
+                val e = self.expression()?
+
+                self.load(e)
+
+                if !self.accept(",") then break
+
+            self.expect(")")?
+
+        self.frame_op("LD", s.level, s.off + 2, s.fix)
+        self.frame_op("LD", s.level, s.off, s.fix)
+        self.emit("CALLF")
+        Ok(Item(MStack, s.ty))
+end Compiler
+
+// "1 parameter", "3 parameters".
+counted(n: usize) -> string = if n == 1 then "1 parameter" else s"$n parameters"

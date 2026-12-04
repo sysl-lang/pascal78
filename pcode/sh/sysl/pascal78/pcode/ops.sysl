@@ -184,7 +184,7 @@ val TRP: u8 = 0x89
 
 // The host services `CSP` names (§ 9), by number; an empty name is undefined.
 val SERVICES: [22]string = ["WRC", "WRI", "WRS", "WRB", "WRR", "WRF", "WLN", "RDC", "RDI", "RDR", "RLN",
-    "EOF", "EOL", "", "", "", "SQT", "SIN", "COS", "EXP", "LN", "ATN"]
+    "EOF", "EOL", "PKC", "", "", "SQT", "SIN", "COS", "EXP", "LN", "ATN"]
 
 // The trap reasons (§ 5), by number; reason 0 has no name.
 val TRAPS: [19]string = ["", "OVERFLOW", "DIVZERO", "MODULUS", "RANGE", "NIL", "SETRANGE", "CASE",

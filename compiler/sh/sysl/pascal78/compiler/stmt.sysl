@@ -1,0 +1,498 @@
+module sh.sysl.pascal78.compiler
+
+// Statements (the Report's chapter 9): assignment, procedure statements, goto, the compound,
+// conditional and repetitive statements, and with. Every statement starts and ends with the evaluation
+// stack empty, which is what lets a goto leave anything.
+
+import sysl.buf.{Buf, buf}
+
+// Whether `a` is a prefix of `b`.
+private is_prefix(a: Buf[int], b: Buf[int]) -> bool
+    if a.len() > b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return false
+
+    true
+
+impl Compiler
+    // `begin statement {; statement} end`.
+    compound(*self) -> Result[unit, CError]
+        self.expect("begin")?
+        self.statement()?
+
+        while self.accept(";") do self.statement()?
+
+        if !self.is("end") then return fail(self.pos(), s"';' or 'end' expected${self.found()}")
+
+        self.next()
+        Ok(())
+
+    // Enters a component of a structured statement: a new place in the nest.
+    enter(*self)
+        self.nctx += 1
+        self.ctx.push(self.nctx)
+
+    leave(*self) = self.ctx.truncate(self.ctx.len() - 1)
+
+    // A statement in a component of a structured statement.
+    inner(*self) -> Result[unit, CError]
+        self.enter()
+        self.statement()?
+        self.leave()
+        Ok(())
+
+    statement(*self) -> Result[unit, CError]
+        if self.tok().kind == TInt && self.toks[self.at + 1].kind == TSym && self.toks[self.at + 1].text == ":"
+            self.define_label()?
+
+        val mark = self.next_local
+        val t = self.tok()
+
+        if t.kind == TIdent then self.ident_statement()?
+        elif self.is("begin")
+            self.enter()
+            self.compound()?
+            self.leave()
+        elif self.accept("if") then self.if_statement()?
+        elif self.accept("while") then self.while_statement()?
+        elif self.accept("repeat") then self.repeat_statement()?
+        elif self.accept("for") then self.for_statement()?
+        elif self.accept("case") then self.case_statement()?
+        elif self.accept("with") then self.with_statement()?
+        elif self.accept("goto") then self.goto_statement()?
+        elif !(self.is(";") || self.is("end") || self.is("else") || self.is("until"))
+            return fail(t.pos, s"a statement expected${self.found()}")
+
+        // A statement's temporaries end with it.
+        self.next_local = mark
+        Ok(())
+    end statement
+
+    // ---- labels and goto --------------------------------------------------------------------
+
+    // The label `n` of this block.
+    label_of(self, n: int, pos: usize) -> Result[int, CError]
+        self.lookup(s"$n") match
+            Some(f) ->
+                val s = self.syms[usize(f.sym)]
+
+                if f.field < 0 && s.kind == SLabel then return Ok(s.proc)
+            None -> ()
+
+        fail(pos, s"label $n is not declared")
+
+    // `n :` before a statement.
+    define_label(*self) -> Result[unit, CError]
+        val t = self.tok()
+
+        self.next()
+        self.next()
+
+        val li = self.label_of(t.ival, t.pos)?
+        val l = self.labels[usize(li)]
+
+        if l.level != self.level then return fail(t.pos, s"label ${t.ival} is not declared in this block")
+        if l.defined then return fail(t.pos, s"label ${t.ival} prefixes more than one statement")
+
+        val path = self.ctx.copy()
+
+        for pd in l.pending
+            if !is_prefix(path, pd.path) then return fail(pd.pos, s"goto ${t.ival} jumps into a structured statement")
+
+        if l.nonlocal && int(path.len()) != l.base
+            return fail(l.nonlocal_pos, s"goto ${t.ival} jumps into a structured statement of the block declaring the label")
+
+        self.labels[usize(li)].defined = true
+        self.labels[usize(li)].path = path
+        self.place(l.asm)
+        Ok(())
+    end define_label
+
+    goto_statement(*self) -> Result[unit, CError]
+        val t = self.tok()
+
+        if t.kind != TInt then return fail(t.pos, s"a label expected${self.found()}")
+
+        self.next()
+
+        val li = self.label_of(t.ival, t.pos)?
+        val l = self.labels[usize(li)]
+
+        if !l.used
+            self.labels[usize(li)].used = true
+            self.labels[usize(li)].used_pos = t.pos
+
+        if l.level == self.level
+            if l.defined
+                if !is_prefix(l.path, self.ctx) then return fail(t.pos, s"goto ${t.ival} jumps into a structured statement")
+            else
+                self.labels[usize(li)].pending.push(Pending(self.ctx.copy(), t.pos))
+
+            self.emit(s"UJP ${l.asm}")
+        else
+            if !l.nonlocal
+                self.labels[usize(li)].nonlocal = true
+                self.labels[usize(li)].nonlocal_pos = t.pos
+
+            self.emit(s"LJP ${self.level - l.level} ${l.asm}")
+
+        Ok(())
+    end goto_statement
+
+    // ---- assignment and procedure statements ------------------------------------------------
+
+    // A statement starting with an identifier.
+    ident_statement(*self) -> Result[unit, CError]
+        val t = self.tok()
+        val f = self.find(t.text, t.pos)?
+        val s = self.syms[usize(f.sym)]
+
+        if f.field >= 0 then return self.assignment()
+
+        s.kind match
+            SProc ->
+                self.next()
+                self.call_proc(s.proc, t.pos)?
+                Ok(())
+            SFormalProc ->
+                self.next()
+                self.call_formal(f.sym, t.pos)?
+                Ok(())
+            SStdProc ->
+                self.next()
+                self.std_proc(s.proc, t.pos)
+            SFunc ->
+                if self.toks[self.at + 1].kind != TSym || self.toks[self.at + 1].text != ":="
+                    return fail(t.pos, s"'${t.text}' is a function, and a function call is not a statement")
+
+                self.result_assignment(s.proc, t.pos)
+            SVar -> self.assignment()
+            else fail(t.pos, s"'${t.text}' is not a variable or a procedure")
+    end ident_statement
+
+    // `f := expression` in the block of function `f`.
+    result_assignment(*self, pi: int, pos: usize) -> Result[unit, CError]
+        self.next()
+        self.next()
+
+        var inside = false
+
+        for a in self.active
+            if a == pi then inside = true
+
+        val pr = self.procs[usize(pi)]
+
+        if !inside then return fail(pos, s"the result of '${pr.name}' can be assigned only within its own block")
+
+        self.procs[usize(pi)].assigned = true
+
+        val dest = Item(MVar, pr.result, level = pr.level, off = pr.res_off)
+
+        self.assign_to(dest)
+
+    // `variable := expression`.
+    assignment(*self) -> Result[unit, CError]
+        val dest = self.designator()?
+
+        self.expect(":=")?
+        self.assign_to(dest)
+
+    // The value of the expression at the cursor stored in `dest`.
+    assign_to(*self, dest: Item) -> Result[unit, CError]
+        if dest.sym >= 0
+            for v in self.fors
+                if v == dest.sym then return fail(self.pos(), s"a for statement's control variable '${self.syms[usize(v)].name}' cannot be assigned in its body")
+
+        if dest.ty == T_TEXT then return fail(self.pos(), "a file cannot be assigned")
+
+        if self.simple_store(dest)
+            val p = self.pos()
+            val e = self.expression()?
+
+            self.coerce(dest.ty, e, p)?
+            self.frame_op("ST", dest.level, dest.off, dest.fix)
+        else
+            self.addr(dest)
+
+            val p = self.pos()
+            val e = self.expression()?
+
+            self.coerce(dest.ty, e, p)?
+            self.store_through(dest)
+
+        Ok(())
+    end assign_to
+
+    // ---- conditional statements -------------------------------------------------------------
+
+    // A boolean expression, loaded.
+    condition(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val e = self.expression()?
+
+        if self.host(e.ty) != T_BOOL then return fail(p, s"a condition is boolean, not ${self.type_name(e.ty)}")
+
+        self.load(e)
+        Ok(())
+
+    if_statement(*self) -> Result[unit, CError]
+        self.condition()?
+        self.expect("then")?
+
+        val l_else = self.new_label()
+
+        self.emit(s"FJP $l_else")
+        self.inner()?
+
+        if self.accept("else")
+            val l_end = self.new_label()
+
+            self.emit(s"UJP $l_end")
+            self.place(l_else)
+            self.inner()?
+            self.place(l_end)
+        else
+            self.place(l_else)
+
+        Ok(())
+    end if_statement
+
+    case_statement(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val e = self.expression()?
+
+        if !self.is_ordinal(e.ty) then return fail(p, s"a case selector is of an ordinal type, not ${self.type_name(e.ty)}")
+
+        self.load(e)
+        self.expect("of")?
+
+        val l_tab = self.new_label()
+        val l_end = self.new_label()
+
+        self.emit(s"UJP $l_tab")
+
+        var values: Buf[int] = buf()
+        var targets: Buf[string] = buf()
+
+        loop
+            if self.is("end") then break
+
+            val arm = self.new_label()
+
+            loop
+                val lp = self.pos()
+                val c = self.ord_constant()?
+
+                if !self.compatible(c.ty, e.ty) then return fail(lp, s"the case label is ${self.type_name(c.ty)}, but the selector is ${self.type_name(e.ty)}")
+
+                for v in values
+                    if v == c.ival then return fail(lp, s"the case label ${c.ival} occurs twice")
+
+                values.push(c.ival)
+                targets.push(arm)
+
+                if !self.accept(",") then break
+
+            self.expect(":")?
+            self.place(arm)
+            self.inner()?
+            self.emit(s"UJP $l_end")
+
+            if !self.accept(";") then break
+
+        if !self.is("end") then return fail(self.pos(), s"';' or 'end' expected${self.found()}")
+
+        self.next()
+        self.place(l_tab)
+        self.case_table(values, targets)
+        self.place(l_end)
+        Ok(())
+    end case_statement
+
+    // The jump on the selector to its arm: a table where the labels are dense enough, else a chain of
+    // comparisons. No arm traps `CASE`.
+    case_table(*self, values: Buf[int], targets: Buf[string])
+        if values.len() == 0
+            self.emit("TRP CASE")
+            return
+
+        var lo = values[0]
+        var hi = values[0]
+
+        for v in values
+            if v < lo then lo = v
+            if v > hi then hi = v
+
+        val span = hi - lo + 1
+
+        if span <= 256 && span <= 4 * int(values.len()) + 8
+            val l_trap = self.new_label()
+            var line = s"XJP $lo $hi"
+            var gaps = false
+
+            for k in lo..<hi + 1
+                var to = l_trap
+
+                for i in 0..<values.len()
+                    if values[i] == k then to = targets[i]
+
+                if to == l_trap then gaps = true
+
+                line = line + s" $to"
+
+            self.emit(line)
+
+            if gaps
+                self.place(l_trap)
+                self.emit("TRP CASE")
+        else
+            for i in 0..<values.len()
+                val next = self.new_label()
+
+                self.emit("DUP")
+                self.push_int(values[i])
+                self.emit("EQUI")
+                self.emit(s"FJP $next")
+                self.emit("DRP")
+                self.emit(s"UJP ${targets[i]}")
+                self.place(next)
+
+            self.emit("TRP CASE")
+    end case_table
+
+    // ---- repetitive statements --------------------------------------------------------------
+
+    while_statement(*self) -> Result[unit, CError]
+        val l_top = self.new_label()
+        val l_end = self.new_label()
+
+        self.place(l_top)
+        self.condition()?
+        self.expect("do")?
+        self.emit(s"FJP $l_end")
+        self.inner()?
+        self.emit(s"UJP $l_top")
+        self.place(l_end)
+        Ok(())
+
+    repeat_statement(*self) -> Result[unit, CError]
+        val l_top = self.new_label()
+
+        self.place(l_top)
+        self.enter()
+        self.statement()?
+
+        while self.accept(";") do self.statement()?
+
+        self.leave()
+
+        if !self.is("until") then return fail(self.pos(), s"';' or 'until' expected${self.found()}")
+
+        self.next()
+        self.condition()?
+        self.emit(s"FJP $l_top")
+        Ok(())
+
+    // `for v := a to|downto b do S`: the bounds are evaluated once, into temporaries; the body runs
+    // with v at each value from a to b, and not at all when a is past b.
+    for_statement(*self) -> Result[unit, CError]
+        val vp = self.pos()
+        val name = self.ident()?
+        val f = self.find(name, vp)?
+        val v = self.syms[usize(f.sym)]
+
+        if f.field >= 0 || v.kind != SVar || v.indirect || v.ty == T_TEXT || !self.is_ordinal(v.ty)
+            return fail(vp, "a for statement's control variable is a variable of an ordinal type, not a variable parameter or a field")
+
+        self.expect(":=")?
+
+        val ap = self.pos()
+        val a = self.expression()?
+
+        if !self.compatible(v.ty, a.ty) then return fail(ap, s"the initial value is ${self.type_name(a.ty)}, but '$name' is ${self.type_name(v.ty)}")
+
+        val up = self.is("to")
+
+        if !up && !self.is("downto") then return fail(self.pos(), s"'to' or 'downto' expected${self.found()}")
+
+        self.next()
+
+        val ta = self.alloc(2)
+        val tb = self.alloc(2)
+
+        self.load(a)
+        self.emit(s"STL $ta")
+
+        val bp = self.pos()
+        val b = self.expression()?
+
+        if !self.compatible(v.ty, b.ty) then return fail(bp, s"the final value is ${self.type_name(b.ty)}, but '$name' is ${self.type_name(v.ty)}")
+
+        self.load(b)
+        self.emit(s"STL $tb")
+        self.expect("do")?
+
+        val l_top = self.new_label()
+        val l_end = self.new_label()
+
+        self.emit(s"LDL $ta")
+        self.emit(s"LDL $tb")
+        self.emit(if up then "LEQI" else "GEQI")
+        self.emit(s"FJP $l_end")
+
+        if self.needs_check(v.ty, b.ty)
+            self.emit(s"LDL $tb")
+            self.range_check(v.ty)
+            self.emit("DRP")
+
+        self.emit(s"LDL $ta")
+
+        if self.needs_check(v.ty, a.ty) then self.range_check(v.ty)
+
+        self.frame_op("ST", v.level, v.off, v.fix)
+        self.place(l_top)
+        self.fors.push(f.sym)
+        self.inner()?
+        self.fors.truncate(self.fors.len() - 1)
+        self.frame_op("LD", v.level, v.off, v.fix)
+        self.emit(s"LDL $tb")
+        self.emit("NEQI")
+        self.emit(s"FJP $l_end")
+        self.frame_op("LD", v.level, v.off, v.fix)
+        self.emit(if up then "INCI 1" else "DECI 1")
+        self.frame_op("ST", v.level, v.off, v.fix)
+        self.emit(s"UJP $l_top")
+        self.place(l_end)
+        Ok(())
+    end for_statement
+
+    // `with r {, r} do S`: each record's fields are in scope in S. A record not at a fixed frame
+    // offset has its address kept in a temporary.
+    with_statement(*self) -> Result[unit, CError]
+        val mark = self.syms.len()
+
+        loop
+            val p = self.pos()
+            val r = self.designator()?
+
+            if self.kind(r.ty) != KRecord then return fail(p, s"a with statement names a record variable, not ${self.type_name(r.ty)}")
+
+            if r.mode == MVar
+                self.syms.push(Sym("", SWith, ty = r.ty, level = r.level, off = r.off, fix = r.fix))
+            else
+                self.addr(r)
+
+                val t = self.alloc(2)
+
+                self.emit(s"STL $t")
+                self.syms.push(Sym("", SWith, ty = r.ty, level = self.level, off = t, indirect = true))
+
+            if !self.accept(",") then break
+
+        self.expect("do")?
+        self.inner()?
+        self.syms.truncate(mark)
+        Ok(())
+    end with_statement
+end Compiler

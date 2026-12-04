@@ -1,0 +1,30 @@
+module sh.sysl.pascal78.compiler
+
+// The compiler's entry points: Pascal source to p-code text, and to a code file.
+
+import pcode.sh.sysl.pascal78.pcode.{CodeFile, assemble}
+import sh.sysl.parsing.source_of
+
+// The p-code text of the Pascal program `text`; the first compile error instead.
+compile_text(text: string) -> Result[string, CError]
+    var c = new_compiler(lex(text)?)
+
+    c.program()?
+    Ok(render(c))
+
+// `e` as `name:line:col: message`.
+located(name: string, text: string, e: CError) -> string
+    val loc = source_of(name, text).locate(e.pos)
+
+    s"$name:${loc.line}:${loc.col}: ${e.msg}"
+
+// The code file of the Pascal program `text` read from `name`; the first compile error, as
+// `name:line:col: message`, instead.
+compile(name: string, text: string) -> Result[CodeFile, string]
+    val src = compile_text(text) match
+        Ok(s) -> s
+        Err(e) -> return Err(located(name, text, e))
+
+    assemble(src) match
+        Ok(f) -> Ok(f)
+        Err(e) -> Err(s"$name: the generated p-code does not assemble ($e); this is a compiler bug")

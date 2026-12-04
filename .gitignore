@@ -4,4 +4,6 @@ pcode/pcode
 pcode/p78as
 pcode/p78dis
 pmachine/pmachine
+compiler/compiler
+compiler/p78c
 pmachine/p78run

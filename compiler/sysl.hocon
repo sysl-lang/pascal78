@@ -1,0 +1,25 @@
+// The Pascal compiler: the Report's language (Jensen and Wirth, 2nd edition, 1978) to a pascal78 code
+// file. Module `sh.sysl.pascal78.compiler`; the command `p78c` is `bin/p78c.sysl`
+// (`p78c prog.pas [-o prog.p78] [-S]`).
+//
+// One pass, as the language was designed to be compiled: the parser checks and generates p-code as it
+// reads, the p-code is written as the assembler's text (`docs/pcode.md` § 11), and `pcode`'s assembler
+// turns that into the code file. Its tests are the compile errors the Report implies, one by one; the
+// programs under `tests/pascal/` are compiled and run end to end by `pmachine`'s tests.
+
+package {
+  name    = "compiler"
+  version = "0.1.0"
+  sysl    = "0.14.10"
+}
+
+// **`heap`** for the token list, the tables and the generated text; **`os`** for the command's files.
+requires {
+  heap = true
+  os   = true
+}
+
+dependencies {
+  pcode { workspace = true }
+  parsing { git = "github.com/sysl-lang/parsing", version = "0.15.2" }
+}

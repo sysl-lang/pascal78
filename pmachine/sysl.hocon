@@ -19,6 +19,9 @@ requires {
   os   = true
 }
 
+// **`compiler`** so that `p78run prog.pas` compiles first, and so that the Pascal programs under
+// `tests/pascal/` are compiled and run end to end here.
 dependencies {
   pcode { workspace = true }
+  compiler { workspace = true }
 }

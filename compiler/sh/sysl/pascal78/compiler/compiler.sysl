@@ -1,0 +1,444 @@
+module sh.sysl.pascal78.compiler
+
+// The compiler's state and the services every part of the parser uses: the token cursor, the scopes,
+// the types' properties, and the instructions written for the procedure being compiled.
+//
+// The compiler is one pass, as the Report's language was designed to be: each declaration is entered
+// as it is read and each statement generates its p-code as it is parsed. The p-code is written as the
+// assembler's text (`docs/pcode.md` § 11), one buffer per procedure, and `pcode`'s assembler makes
+// the code file. A parameter's offset from MP depends on its procedure's local size, which is only
+// known when the body has been compiled, so an instruction naming a parameter carries a fix-up
+// (`Ins.fix`) resolved when the text is written.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.str_builder
+
+// The standard procedures' ids.
+val SP_READ = 1
+val SP_READLN = 2
+val SP_WRITE = 3
+val SP_WRITELN = 4
+val SP_NEW = 5
+val SP_DISPOSE = 6
+val SP_PACK = 7
+val SP_UNPACK = 8
+val SP_PAGE = 9
+val SP_GET = 10
+val SP_PUT = 11
+val SP_RESET = 12
+val SP_REWRITE = 13
+
+// The standard functions' ids.
+val SF_ABS = 1
+val SF_SQR = 2
+val SF_ODD = 3
+val SF_SUCC = 4
+val SF_PRED = 5
+val SF_ORD = 6
+val SF_CHR = 7
+val SF_TRUNC = 8
+val SF_ROUND = 9
+val SF_EOLN = 10
+val SF_EOF = 11
+val SF_SIN = 12
+val SF_COS = 13
+val SF_EXP = 14
+val SF_LN = 15
+val SF_SQRT = 16
+val SF_ARCTAN = 17
+
+// `input` and `output`, as the `proc` of their symbols.
+val F_INPUT = 1
+val F_OUTPUT = 2
+
+// The failure of a compilation at `pos`.
+fail[T](pos: usize, msg: string) -> Result[T, CError] = Err(CError(pos, msg))
+
+// A record's field found through a `with`: the with-symbol and the field's index.
+struct Found
+    sym: int
+    field: int
+
+// A field list's size and its variant part.
+struct FieldList
+    size: int
+    part: int
+
+// The compiler.
+struct Compiler
+    toks: Buf[Token]
+    at: usize = 0
+
+    types: Buf[Type] = buf()
+    parts: Buf[VariantPart] = buf()
+    syms: Buf[Sym] = buf()
+    scopes: Buf[usize] = buf()
+    procs: Buf[ProcInfo] = buf()
+    labels: Buf[LabelInfo] = buf()
+    // The procedures in the order their code is written: each after the ones it contains.
+    order: Buf[int] = buf()
+    // The procedures whose bodies are being compiled, outermost first.
+    active: Buf[int] = buf()
+
+    // The procedure being compiled, its level, and its frame's allocation.
+    cur: int = 0
+    level: int = 1
+    next_local: int = 8
+    max_local: int = 8
+    code: Buf[Ins] = buf()
+
+    nlabel: int = 0
+    // The constant pool's lines, and the strings already in it.
+    consts: Buf[string] = buf()
+    strs: Map[string, string] = map()
+    str_types: Map[int, int] = map()
+    set_types: Map[int, int] = map()
+
+    // The nest of structured statements around the statement being compiled, for the goto rule.
+    ctx: Buf[int] = buf()
+    nctx: int = 0
+    // The control variables of the for statements being compiled.
+    fors: Buf[int] = buf()
+    // Pointer types whose target was not yet declared: the type, the name and where.
+    pend_ptrs: Buf[Sym] = buf()
+
+    has_input: bool = false
+    has_output: bool = false
+    // The global slot of `output^`.
+    outbuf: int = 8
+end Compiler
+
+// A compiler over `toks` with the standard names declared.
+new_compiler(toks: Buf[Token]) -> Compiler
+    var c = Compiler(toks)
+
+    c.types.push(Type(KInt, "integer", lo = -32768, hi = 32767, host = T_INT))
+    c.types.push(Type(KReal, "real", host = T_REAL, size = 4))
+    c.types.push(Type(KBool, "boolean", lo = 0, hi = 1, host = T_BOOL))
+    c.types.push(Type(KChar, "char", lo = 0, hi = 255, host = T_CHAR))
+    c.types.push(Type(KFile, "text", host = T_TEXT, elem = T_CHAR))
+    c.types.push(Type(KNil, "nil", host = T_NIL))
+    c.types.push(Type(KSet, "set", host = T_EMPTYSET, size = 32))
+
+    c.scopes.push(0)
+
+    for (n, t) in [("integer", T_INT), ("real", T_REAL), ("boolean", T_BOOL), ("char", T_CHAR), ("text", T_TEXT)]
+        c.syms.push(Sym(n, SType, ty = t))
+
+    c.syms.push(Sym("false", SConst, ty = T_BOOL, ival = 0))
+    c.syms.push(Sym("true", SConst, ty = T_BOOL, ival = 1))
+    c.syms.push(Sym("maxint", SConst, ty = T_INT, ival = 32767))
+    c.syms.push(Sym("input", SVar, ty = T_TEXT, proc = F_INPUT))
+    c.syms.push(Sym("output", SVar, ty = T_TEXT, proc = F_OUTPUT))
+
+    val sps = ["read", "readln", "write", "writeln", "new", "dispose", "pack", "unpack", "page", "get", "put",
+        "reset", "rewrite"]
+
+    for i in 0..<sps.len do c.syms.push(Sym(sps[i], SStdProc, proc = int(i) + 1))
+
+    val sfs = ["abs", "sqr", "odd", "succ", "pred", "ord", "chr", "trunc", "round", "eoln", "eof", "sin", "cos",
+        "exp", "ln", "sqrt", "arctan"]
+
+    for i in 0..<sfs.len do c.syms.push(Sym(sfs[i], SStdFunc, proc = int(i) + 1))
+
+    c
+end new_compiler
+
+impl Compiler
+    // ---- tokens -----------------------------------------------------------------------------
+
+    tok(self) -> Token = self.toks[self.at]
+
+    pos(self) -> usize = self.toks[self.at].pos
+
+    next(*self)
+        if self.toks[self.at].kind != TEof then self.at += 1
+
+    is(self, s: string) -> bool = self.toks[self.at].kind == TSym && self.toks[self.at].text == s
+
+    accept(*self, s: string) -> bool
+        if !self.is(s) then return false
+
+        self.next()
+        true
+
+    expect(*self, s: string) -> Result[unit, CError]
+        if !self.accept(s) then return fail(self.pos(), s"'$s' expected${self.found()}")
+
+        Ok(())
+
+    // ", found ..." naming the token at the cursor.
+    found(self) -> string
+        val t = self.tok()
+
+        t.kind match
+            TEof -> ", found the end of the program"
+            TStr -> s", found '${t.text}'"
+            else s", found '${t.text}'"
+
+    ident(*self) -> Result[string, CError]
+        val t = self.tok()
+
+        if t.kind != TIdent then return fail(t.pos, s"identifier expected${self.found()}")
+
+        self.next()
+        Ok(t.text)
+
+    // ---- scopes -----------------------------------------------------------------------------
+
+    open_scope(*self) = self.scopes.push(self.syms.len())
+
+    close_scope(*self)
+        self.syms.truncate(self.scopes[self.scopes.len() - 1])
+        self.scopes.truncate(self.scopes.len() - 1)
+
+    // Declares `s` in the innermost scope; a name already declared there is refused.
+    declare(*self, s: Sym, pos: usize) -> Result[int, CError]
+        val base = self.scopes[self.scopes.len() - 1]
+
+        for i in base..<self.syms.len()
+            if self.syms[i].name == s.name && self.syms[i].kind != SWith
+                return fail(pos, s"'${s.name}' is declared twice in this block")
+
+        self.syms.push(s)
+        Ok(int(self.syms.len()) - 1)
+
+    // The innermost declaration of `name`, or a field of a record a `with` opened.
+    lookup(self, name: string) -> Option[Found]
+        var i = self.syms.len()
+
+        while i > 0
+            i -= 1
+
+            val s = self.syms[i]
+
+            if s.kind == SWith
+                val fs = self.types[usize(s.ty)].fields
+
+                for k in 0..<fs.len()
+                    if fs[k].name == name then return Some(Found(int(i), int(k)))
+            elif s.name == name
+                return Some(Found(int(i), -1))
+
+        None
+
+    // The symbol `name` must denote, by its kind's description.
+    find(self, name: string, pos: usize) -> Result[Found, CError]
+        self.lookup(name) match
+            Some(f) -> Ok(f)
+            None -> fail(pos, s"'$name' is not declared")
+
+    // ---- types ------------------------------------------------------------------------------
+
+    new_type(*self, t: Type) -> int
+        self.types.push(t)
+
+        val n = int(self.types.len()) - 1
+
+        if self.types[usize(n)].host < 0 then self.types[usize(n)].host = n
+
+        n
+
+    ty(self, t: int) -> Type = self.types[usize(t)]
+
+    kind(self, t: int) -> Kind = self.types[usize(t)].kind
+
+    host(self, t: int) -> int = if t < 0 then t else self.types[usize(t)].host
+
+    is_ordinal(self, t: int) -> bool
+        if t < 0 then return false
+
+        self.kind(t) match
+            KInt -> true
+            KBool -> true
+            KChar -> true
+            KEnum -> true
+            KSub -> true
+            else false
+
+    is_int(self, t: int) -> bool = t >= 0 && self.host(t) == T_INT
+
+    is_real(self, t: int) -> bool = t == T_REAL
+
+    is_num(self, t: int) -> bool = self.is_int(t) || t == T_REAL
+
+    // A string type: `packed array [1..n] of char`.
+    is_string(self, t: int) -> bool
+        if t < 0 || self.kind(t) != KArray then return false
+
+        val a = self.ty(t)
+
+        a.packed && self.host(a.elem) == T_CHAR && self.is_int(a.index) && self.ty(a.index).lo == 1
+
+    str_len(self, t: int) -> int = self.ty(self.ty(t).index).hi
+
+    // A scalar held in one word: an ordinal or a pointer.
+    is_word(self, t: int) -> bool = self.is_ordinal(t) || self.kind(t) == KPtr || t == T_NIL
+
+    // An ordinal that fits a byte, so a packed structure holds it in one.
+    byteable(self, t: int) -> bool = self.is_ordinal(t) && self.ty(t).lo >= 0 && self.ty(t).hi <= 255
+
+    // The bytes a set of `t` is stored in.
+    set_bytes(self, t: int) -> int
+        val base = self.ty(t).elem
+
+        if base < 0 then 32 else self.ty(base).hi / 8 + 1
+
+    size(self, t: int) -> int = self.ty(t).size
+
+    // The type `packed array [1..n] of char`.
+    string_type(*self, n: int) -> int
+        self.str_types.get(n) match
+            Some(t) -> return t
+            None -> ()
+
+        val index = self.new_type(Type(KSub, s"1..$n", lo = 1, hi = n, host = T_INT))
+        val t = self.new_type(Type(KArray, "", elem = T_CHAR, index = index, packed = true, size = n))
+
+        self.str_types.put(n, t)
+        t
+
+    // The type `set of` the host of `base`.
+    set_of(*self, base: int) -> int
+        val h = self.host(base)
+
+        self.set_types.get(h) match
+            Some(t) -> return t
+            None -> ()
+
+        val t = self.new_type(Type(KSet, "", elem = h, size = 32))
+
+        self.set_types.put(h, t)
+        t
+
+    // How a message names type `t`.
+    type_name(self, t: int) -> string
+        if t < 0 then return "no type"
+
+        val y = self.ty(t)
+
+        if y.name != "" && y.kind != KSub then return y.name
+        if self.is_string(t) then return s"a string of ${self.str_len(t)} characters"
+
+        y.kind match
+            KSub -> s"the subrange ${y.lo}..${y.hi} of ${self.type_name(y.host)}"
+            KEnum -> "an enumeration"
+            KArray -> "an array"
+            KRecord -> "a record"
+            KSet -> if y.elem < 0 then "the empty set" else s"a set of ${self.type_name(y.elem)}"
+            KPtr -> "a pointer"
+            KFile -> "a file"
+            else y.name
+
+    // Whether values of `a` and `b` may meet in an operator: the Report's "compatible types".
+    compatible(self, a: int, b: int) -> bool
+        if a == b then return true
+        if a < 0 || b < 0 then return false
+        if self.is_ordinal(a) && self.is_ordinal(b) then return self.host(a) == self.host(b)
+        if self.is_string(a) && self.is_string(b) then return self.str_len(a) == self.str_len(b)
+
+        val ka = self.kind(a)
+        val kb = self.kind(b)
+
+        if ka == KSet && kb == KSet
+            val ea = self.ty(a).elem
+            val eb = self.ty(b).elem
+
+            return ea < 0 || eb < 0 || self.host(ea) == self.host(eb)
+
+        if (ka == KPtr && kb == KNil) || (ka == KNil && kb == KPtr) then return true
+
+        false
+    end compatible
+
+    // ---- the frame --------------------------------------------------------------------------
+
+    // `n` bytes of the current frame's locals.
+    alloc(*self, n: int) -> int
+        val at = self.next_local
+
+        self.next_local += n
+
+        if self.next_local > self.max_local then self.max_local = self.next_local
+
+        at
+
+    // ---- instructions -----------------------------------------------------------------------
+
+    emit(*self, text: string) = self.code.push(Ins(text))
+
+    // An instruction whose last operand is frame offset `off`, from the parameters of `fix` if it is
+    // not -1.
+    emit_off(*self, text: string, off: int, fix: int)
+        if fix < 0 then self.code.push(Ins(s"$text $off")) else self.code.push(Ins(text, fix, off))
+
+    new_label(*self) -> string
+        self.nlabel += 1
+        s"L${self.nlabel}"
+
+    place(*self, l: string) = self.emit(s"$l:")
+
+    // A load (`"LD"`), store (`"ST"`) or address (`"LA"`) of the word at frame offset `off` of the
+    // block at `level`: through MP, GP, or a walk up the static links.
+    frame_op(*self, op: string, level: int, off: int, fix: int)
+        if level == 1 && fix < 0
+            self.emit_off(if op == "LD" then "LDG" elif op == "ST" then "STG" else "LGA", off, fix)
+        elif level == self.level
+            self.emit_off(if op == "LD" then "LDL" elif op == "ST" then "STL" else "LLA", off, fix)
+        else
+            val d = self.level - level
+
+            self.emit_off(s"${if op == "LD" then "LDI" elif op == "ST" then "STI" else "LIA"} $d", off, fix)
+
+    // Pushes the integer `v`.
+    push_int(*self, v: int)
+        if v >= 0 && v <= 255 then self.emit(s"LDCB $v") else self.emit(s"LDCI $v")
+
+    // A pool entry holding `text`'s bytes; the same text shares one.
+    string_const(*self, text: string) -> string
+        self.strs.get(text) match
+            Some(k) -> return k
+            None -> ()
+
+        val k = s"k${self.consts.len()}"
+        var b = str_builder()
+
+        b.push(s".const $k bytes")
+
+        for c in text.bytes
+            b.push(" ")
+            b.push_int(int(c))
+
+        self.consts.push(b.finish())
+        self.strs.put(text, k)
+        k
+end Compiler
+
+// The p-code text of the whole program, every fix-up resolved.
+render(c: Compiler) -> string
+    var b = str_builder()
+
+    b.push("; generated by p78c\n")
+
+    for k in c.consts
+        b.push(k)
+        b.push("\n")
+
+    for p in c.order
+        val pr = c.procs[usize(p)]
+
+        b.push(s"\n.proc ${pr.asm} ${pr.level} ${pr.pbytes} ${pr.locals}\n")
+
+        for i in pr.code
+            if i.text.ends_with(":") then b.push(i.text) else b.push(s"    ${i.text}")
+
+            if i.fix >= 0
+                b.push(" ")
+                b.push_int(8 + c.procs[usize(i.fix)].locals + i.off)
+
+            b.push("\n")
+
+    b.push(s"\n.entry ${c.procs[0].asm}\n")
+    b.finish()
+end render

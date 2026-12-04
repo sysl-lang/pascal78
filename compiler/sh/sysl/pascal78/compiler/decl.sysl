@@ -1,0 +1,705 @@
+module sh.sysl.pascal78.compiler
+
+// Declarations (the Report's chapters 4–6, 10, 11 and 13): the program heading, a block's label,
+// constant, type and variable parts, and procedure and function declarations with their parameters.
+
+import sysl.buf.{Buf, buf}
+
+impl Compiler
+    // `program name (files) ; block .`
+    program(*self) -> Result[unit, CError]
+        self.expect("program")?
+        self.ident()?
+
+        if !self.is("(")
+            return fail(self.pos(), s"'(' expected${self.found()}: the program heading lists the files the program uses, as in 'program hello(output);'")
+
+        self.next()
+
+        loop
+            val p = self.pos()
+            val f = self.ident()?
+
+            if f == "input"
+                self.has_input = true
+            elif f == "output"
+                self.has_output = true
+            else
+                return fail(p, s"'$f' is an external file; files other than input and output are not supported yet")
+
+            if !self.accept(",") then break
+
+        self.expect(")")?
+        self.expect(";")?
+
+        self.procs.push(ProcInfo("main", "main", 1, buf(), defined = true))
+        self.code = self.procs[0].code
+        self.active.push(0)
+        self.open_scope()
+        self.outbuf = self.alloc(2)
+        self.block(0)?
+        self.emit("RET 0")
+        self.procs[0].locals = self.max_local - 8
+        self.order.push(0)
+        self.close_scope()
+
+        if !self.is(".") then return fail(self.pos(), s"'.' expected at the end of the program${self.found()}")
+
+        Ok(())
+    end program
+
+    // A block: its declarations, then its statement part, for procedure `p` (0 the program).
+    block(*self, p: int) -> Result[unit, CError]
+        val first_label = self.labels.len()
+
+        if self.accept("label") then self.label_part()?
+        if self.accept("const") then self.const_part()?
+        if self.accept("type") then self.type_part()?
+        if self.accept("var") then self.var_part()?
+
+        while self.is("procedure") || self.is("function") do self.proc_decl()?
+
+        val base = self.scopes[self.scopes.len() - 1]
+
+        for i in base..<self.syms.len()
+            val s = self.syms[i]
+
+            if (s.kind == SProc || s.kind == SFunc) && !self.procs[usize(s.proc)].defined
+                return fail(self.procs[usize(s.proc)].pos, s"'${s.name}' is declared forward but its block is never given")
+
+        if !self.is("begin") then return fail(self.pos(), s"'begin' expected${self.found()}")
+
+        self.nctx += 1
+        self.ctx.push(self.nctx)
+
+        for i in first_label..<self.labels.len() do self.labels[i].base = int(self.ctx.len())
+
+        self.compound()?
+        self.ctx.truncate(self.ctx.len() - 1)
+
+        for i in first_label..<self.labels.len()
+            val l = self.labels[i]
+
+            if l.used && !l.defined then return fail(l.used_pos, s"label ${l.num} prefixes no statement of its block")
+
+        Ok(())
+    end block
+
+    // `label n {, n} ;`
+    label_part(*self) -> Result[unit, CError]
+        loop
+            val t = self.tok()
+
+            if t.kind != TInt then return fail(t.pos, s"a label (an unsigned integer) expected${self.found()}")
+            if t.ival > 9999 then return fail(t.pos, "a label has at most four digits")
+
+            self.next()
+
+            val li = int(self.labels.len())
+
+            self.labels.push(LabelInfo(t.ival, s"G$li", self.level))
+            self.declare(Sym(s"${t.ival}", SLabel, proc = li), t.pos)?
+
+            if !self.accept(",") then break
+
+        self.expect(";")
+
+    // `const name = constant ; ...`
+    const_part(*self) -> Result[unit, CError]
+        loop
+            val p = self.pos()
+            val name = self.ident()?
+
+            self.expect("=")?
+
+            val v = self.constant()?
+
+            self.declare(Sym(name, SConst, ty = v.ty, ival = v.ival, rval = v.rval, sval = v.sval), p)?
+            self.expect(";")?
+
+            if self.tok().kind != TIdent then break
+
+        Ok(())
+
+    // A constant (the Report's 5): a number, a string, or a constant identifier, the first and last
+    // with an optional sign.
+    constant(*self) -> Result[Item, CError]
+        val p = self.pos()
+        var neg = false
+        var signed = false
+
+        if self.is("+") || self.is("-")
+            neg = self.is("-")
+            signed = true
+            self.next()
+
+        val t = self.tok()
+        var it = t.kind match
+            TInt -> Item(MConst, T_INT, ival = t.ival)
+            TReal -> Item(MConst, T_REAL, rval = t.rval)
+            TStr ->
+                if signed then return fail(p, "a sign cannot stand before a string")
+
+                if t.text.bytes.len == 1 then Item(MConst, T_CHAR, ival = t.ival) else Item(MConst, self.string_type(int(t.text.bytes.len)), sval = t.text)
+            TIdent ->
+                val f = self.find(t.text, t.pos)?
+                val s = self.syms[usize(f.sym)]
+
+                if f.field >= 0 || s.kind != SConst then return fail(t.pos, s"'${t.text}' is not a constant")
+
+                Item(MConst, s.ty, ival = s.ival, rval = s.rval, sval = s.sval)
+            else return fail(t.pos, s"a constant expected${self.found()}")
+
+        self.next()
+
+        if signed
+            if !self.is_num(it.ty) then return fail(p, "a sign stands only before a number")
+
+            if neg
+                it.ival = -it.ival
+                it.rval = -it.rval
+
+        Ok(it)
+    end constant
+
+    // An ordinal constant, as a case label, a subrange bound or a variant tag.
+    ord_constant(*self) -> Result[Item, CError]
+        val p = self.pos()
+        val c = self.constant()?
+
+        if !self.is_ordinal(c.ty) then return fail(p, s"an ordinal constant expected, found ${self.type_name(c.ty)}")
+
+        Ok(c)
+
+    // `type name = type ; ...`
+    type_part(*self) -> Result[unit, CError]
+        loop
+            val p = self.pos()
+            val name = self.ident()?
+
+            self.expect("=")?
+
+            val t = self.type_denoter()?
+
+            if self.types[usize(t)].name == "" then self.types[usize(t)].name = name
+
+            self.declare(Sym(name, SType, ty = t), p)?
+            self.expect(";")?
+
+            if self.tok().kind != TIdent then break
+
+        self.resolve_ptrs()
+
+    // Points every pointer type declared before its target at the target.
+    resolve_ptrs(*self) -> Result[unit, CError]
+        for s in self.pend_ptrs
+            val f = self.find(s.name, usize(s.off))?
+            val t = self.syms[usize(f.sym)]
+
+            if f.field >= 0 || t.kind != SType then return fail(usize(s.off), s"'${s.name}' is not a type")
+
+            self.types[usize(s.ty)].elem = t.ty
+
+        self.pend_ptrs.truncate(0)
+        Ok(())
+
+    // `var a, b : type ; ...`
+    var_part(*self) -> Result[unit, CError]
+        loop
+            var names: Buf[string] = buf()
+            var at: Buf[usize] = buf()
+
+            loop
+                at.push(self.pos())
+                names.push(self.ident()?)
+
+                if !self.accept(",") then break
+
+            self.expect(":")?
+
+            val tp = self.pos()
+            val t = self.type_denoter()?
+
+            self.no_file(t, tp)?
+
+            for i in 0..<names.len()
+                val off = self.alloc(self.size(t))
+
+                self.declare(Sym(names[i], SVar, ty = t, level = self.level, off = off), at[i])?
+
+            self.expect(";")?
+
+            if self.tok().kind != TIdent then break
+
+        self.resolve_ptrs()
+
+    // Refuses a file type, or a structure holding one, as a variable's.
+    no_file(self, t: int, pos: usize) -> Result[unit, CError]
+        val y = self.ty(t)
+
+        y.kind match
+            KFile -> fail(pos, "file variables other than input and output are not supported yet")
+            KArray -> self.no_file(y.elem, pos)
+            KRecord ->
+                for f in y.fields do self.no_file(f.ty, pos)?
+
+                Ok(())
+            else Ok(())
+
+    // ---- types ------------------------------------------------------------------------------
+
+    // A type (the Report's 6): an identifier, an enumeration, a subrange, a pointer, or a structured
+    // type, which may be packed.
+    type_denoter(*self) -> Result[int, CError]
+        val p = self.pos()
+
+        if self.accept("packed")
+            if self.accept("array") then return self.array_type(true)
+            if self.accept("record") then return self.record_type(true)
+            if self.accept("set") then return self.set_type(true)
+            if self.accept("file") then return self.file_type(true)
+
+            return fail(self.pos(), s"'array', 'record', 'set' or 'file' expected after 'packed'${self.found()}")
+
+        if self.accept("array") then return self.array_type(false)
+        if self.accept("record") then return self.record_type(false)
+        if self.accept("set") then return self.set_type(false)
+        if self.accept("file") then return self.file_type(false)
+
+        if self.accept("^")
+            val tp = self.pos()
+            val name = self.ident()?
+            val t = self.new_type(Type(KPtr, "", elem = -1))
+
+            self.lookup(name) match
+                Some(f) ->
+                    val s = self.syms[usize(f.sym)]
+
+                    if f.field < 0 && s.kind == SType then self.types[usize(t)].elem = s.ty else self.pend_ptrs.push(Sym(name, SType, ty = t, off = int(tp)))
+                None -> self.pend_ptrs.push(Sym(name, SType, ty = t, off = int(tp)))
+
+            return Ok(t)
+
+        if self.accept("(") then return self.enum_type()
+
+        val t = self.tok()
+
+        if t.kind == TIdent
+            self.lookup(t.text) match
+                Some(f) ->
+                    val s = self.syms[usize(f.sym)]
+
+                    if f.field < 0 && s.kind == SType
+                        self.next()
+                        return Ok(s.ty)
+                None -> return fail(t.pos, s"'${t.text}' is not declared")
+
+        self.subrange(p)
+    end type_denoter
+
+    // `lo .. hi` of ordinal constants.
+    subrange(*self, p: usize) -> Result[int, CError]
+        val lo = self.ord_constant()?
+
+        self.expect("..")?
+
+        val hp = self.pos()
+        val hi = self.ord_constant()?
+
+        if self.host(lo.ty) != self.host(hi.ty) then return fail(hp, "the bounds of a subrange are of different types")
+        if lo.ival > hi.ival then return fail(p, "the lower bound of a subrange exceeds its upper bound")
+
+        Ok(self.new_type(Type(KSub, "", lo = lo.ival, hi = hi.ival, host = self.host(lo.ty))))
+
+    // `( a, b, c )`: the names become constants of the new type.
+    enum_type(*self) -> Result[int, CError]
+        val t = self.new_type(Type(KEnum, "", lo = 0, hi = 0))
+        var n = 0
+
+        loop
+            val p = self.pos()
+            val name = self.ident()?
+
+            self.declare(Sym(name, SConst, ty = t, ival = n), p)?
+            n += 1
+
+            if !self.accept(",") then break
+
+        self.expect(")")?
+        self.types[usize(t)].hi = n - 1
+        Ok(t)
+
+    // An index type: an ordinal type.
+    index_type(*self) -> Result[int, CError]
+        val p = self.pos()
+        val t = self.type_denoter()?
+
+        if !self.is_ordinal(t) then return fail(p, s"an index type is an ordinal type, not ${self.type_name(t)}")
+
+        Ok(t)
+
+    // `array [ index {, index} ] of type`; several indices are arrays of arrays.
+    array_type(*self, packed: bool) -> Result[int, CError]
+        self.expect("[")?
+
+        var indices: Buf[int] = buf()
+        var at: Buf[usize] = buf()
+
+        loop
+            at.push(self.pos())
+            indices.push(self.index_type()?)
+
+            if !self.accept(",") then break
+
+        self.expect("]")?
+        self.expect("of")?
+
+        var t = self.type_denoter()?
+        var k = indices.len()
+
+        while k > 0
+            k -= 1
+
+            val ix = self.ty(indices[k])
+            val esize = if packed && self.byteable(t) then 1 else self.size(t)
+            val n = long(ix.hi) - long(ix.lo) + 1
+
+            if n * long(esize) > 32767 then return fail(at[k], "this array is larger than 32767 bytes")
+
+            t = self.new_type(Type(KArray, "", elem = t, index = indices[k], packed = packed, size = int(n) * esize))
+
+        Ok(t)
+    end array_type
+
+    // `set of ordinal`, whose values must lie in 0..255.
+    set_type(*self, packed: bool) -> Result[int, CError]
+        self.expect("of")?
+
+        val p = self.pos()
+        val base = self.type_denoter()?
+
+        if !self.is_ordinal(base) then return fail(p, s"a set's base type is an ordinal type, not ${self.type_name(base)}")
+
+        val y = self.ty(base)
+
+        if y.lo < 0 || y.hi > 255 then return fail(p, s"a set's base type must lie within 0..255; ${self.type_name(base)} does not")
+
+        val t = self.new_type(Type(KSet, "", elem = base, packed = packed))
+
+        self.types[usize(t)].size = self.set_bytes(t)
+        Ok(t)
+
+    file_type(*self, packed: bool) -> Result[int, CError]
+        self.expect("of")?
+
+        val e = self.type_denoter()?
+
+        Ok(self.new_type(Type(KFile, "", elem = e, packed = packed)))
+
+    // `record field list end`.
+    record_type(*self, packed: bool) -> Result[int, CError]
+        val t = self.new_type(Type(KRecord, "", packed = packed))
+        val fl = self.field_list(t, 0, packed)?
+
+        self.expect("end")?
+        self.types[usize(t)].size = fl.size
+        self.types[usize(t)].variant = fl.part
+        Ok(t)
+
+    // Adds a field to record `t` at `off`, answering the offset after it.
+    add_field(*self, t: int, name: string, ft: int, off: int, packed: bool, pos: usize) -> Result[int, CError]
+        for f in self.types[usize(t)].fields
+            if f.name == name then return fail(pos, s"the field '$name' is declared twice in this record")
+
+        val byte = packed && self.byteable(ft)
+
+        self.types[usize(t)].fields.push(Field(name, ft, off, byte))
+        Ok(off + (if byte then 1 else self.size(ft)))
+
+    // A field list from offset `off`: fixed fields, then an optional variant part.
+    field_list(*self, t: int, start: int, packed: bool) -> Result[FieldList, CError]
+        var off = start
+
+        while self.tok().kind == TIdent
+            var names: Buf[string] = buf()
+            var at: Buf[usize] = buf()
+
+            loop
+                at.push(self.pos())
+                names.push(self.ident()?)
+
+                if !self.accept(",") then break
+
+            self.expect(":")?
+
+            val ft = self.type_denoter()?
+
+            for i in 0..<names.len() do off = self.add_field(t, names[i], ft, off, packed, at[i])?
+
+            if !self.accept(";") then break
+
+        if !self.accept("case") then return Ok(FieldList(off, -1))
+
+        // `case [tag :] type of` — the tag is a field when it is named.
+        val p = self.pos()
+        val first = self.ident()?
+        var tag_ty = -1
+
+        if self.accept(":")
+            val tp = self.pos()
+
+            tag_ty = self.type_name_ref(tp)?
+            off = self.add_field(t, first, tag_ty, off, packed, p)?
+        else
+            tag_ty = self.type_ident(first, p)?
+
+        if !self.is_ordinal(tag_ty) then return fail(p, "a variant part's tag is of an ordinal type")
+
+        self.expect("of")?
+
+        val part = int(self.parts.len())
+
+        self.parts.push(VariantPart(tag_ty, buf()))
+
+        var size = off
+        var seen: Buf[int] = buf()
+
+        loop
+            if self.is("end") || self.is(")") then break
+
+            var labels: Buf[int] = buf()
+
+            loop
+                val lp = self.pos()
+                val c = self.ord_constant()?
+
+                if !self.compatible(c.ty, tag_ty) then return fail(lp, "a variant's label is not of the tag's type")
+
+                for v in seen
+                    if v == c.ival then return fail(lp, s"the variant label ${c.ival} occurs twice")
+
+                seen.push(c.ival)
+                labels.push(c.ival)
+
+                if !self.accept(",") then break
+
+            self.expect(":")?
+            self.expect("(")?
+
+            val sub = self.field_list(t, off, packed)?
+
+            self.expect(")")?
+            self.parts[usize(part)].variants.push(Variant(labels, sub.size, sub.part))
+
+            if sub.size > size then size = sub.size
+
+            if !self.accept(";") then break
+
+        Ok(FieldList(size, part))
+    end field_list
+
+    // A type identifier at the cursor.
+    type_name_ref(*self, p: usize) -> Result[int, CError]
+        val name = self.ident()?
+
+        self.type_ident(name, p)
+
+    type_ident(self, name: string, p: usize) -> Result[int, CError]
+        val f = self.find(name, p)?
+        val s = self.syms[usize(f.sym)]
+
+        if f.field >= 0 || s.kind != SType then return fail(p, s"'$name' is not a type")
+
+        Ok(s.ty)
+
+    // ---- procedures and functions -----------------------------------------------------------
+
+    // A procedure or function declaration: a heading, then `forward` or a block.
+    proc_decl(*self) -> Result[unit, CError]
+        val is_func = self.is("function")
+
+        self.next()
+
+        val p = self.pos()
+        val name = self.ident()?
+        var pi = -1
+
+        // The block of one declared forward earlier in this block.
+        val base = self.scopes[self.scopes.len() - 1]
+
+        for i in base..<self.syms.len()
+            val s = self.syms[i]
+
+            if s.name == name && (s.kind == SProc || s.kind == SFunc) && self.procs[usize(s.proc)].forward && !self.procs[usize(s.proc)].defined
+                if (s.kind == SFunc) != is_func then return fail(p, s"'$name' was declared forward as a ${if is_func then "procedure" else "function"}")
+
+                pi = s.proc
+
+        if pi >= 0
+            if self.is("(") then return fail(self.pos(), s"the parameters of '$name' were given in its forward declaration")
+            if is_func && self.is(":") then return fail(self.pos(), s"the result type of '$name' was given in its forward declaration")
+        else
+            pi = int(self.procs.len())
+            self.procs.push(ProcInfo(name, s"${name}_$pi", self.level + 1, buf(), pos = p))
+
+            if self.accept("(") then self.formal_params(pi)?
+
+            if is_func
+                self.expect(":")?
+
+                val rp = self.pos()
+                val r = self.type_name_ref(rp)?
+
+                if !self.is_word(r) && r != T_REAL then return fail(rp, "a function's result type is an ordinal, real or pointer type")
+
+                self.procs[usize(pi)].result = r
+
+            self.declare(Sym(name, if is_func then SFunc else SProc, ty = self.procs[usize(pi)].result, proc = pi), p)?
+
+        self.expect(";")?
+
+        if self.tok().kind == TIdent && self.tok().text == "forward"
+            if self.procs[usize(pi)].forward then return fail(self.pos(), s"'$name' is already declared forward")
+
+            self.next()
+            self.expect(";")?
+            self.procs[usize(pi)].forward = true
+            return Ok(())
+
+        self.procs[usize(pi)].defined = true
+        self.proc_body(pi)?
+        self.expect(";")
+    end proc_decl
+
+    // `( section {; section} )`: value, `var`, `procedure` and `function` parameters.
+    formal_params(*self, pi: int) -> Result[unit, CError]
+        var ps: Buf[Param] = buf()
+
+        loop
+            var mode = PValue
+
+            if self.accept("var") then mode = PVar
+            elif self.accept("procedure") then mode = PProc
+            elif self.accept("function") then mode = PFunc
+
+            var names: Buf[string] = buf()
+
+            loop
+                names.push(self.ident()?)
+
+                if !self.accept(",") then break
+
+            var t = -1
+
+            if mode != PProc
+                if mode == PFunc && !self.is(":") then return fail(self.pos(), s"':' and the result type expected${self.found()}")
+
+                self.expect(":")?
+
+                val tp = self.pos()
+
+                t = self.type_name_ref(tp)?
+
+                if mode == PFunc && !self.is_word(t) && t != T_REAL then return fail(tp, "a function's result type is an ordinal, real or pointer type")
+                if mode == PValue then self.no_file(t, tp)?
+
+            val size = mode match
+                PVar -> 2
+                PProc -> 4
+                PFunc -> 4
+                PValue ->
+                    val k = self.kind(t)
+
+                    if k == KArray || k == KRecord then 2 elif k == KSet then 32 else self.size(t)
+
+            for n in names do ps.push(Param(n, t, mode, 0, size))
+
+            if !self.accept(";") then break
+
+        self.expect(")")?
+
+        // The first parameter is pushed first, so it sits highest.
+        var off = 0
+        var k = ps.len()
+
+        while k > 0
+            k -= 1
+            ps[k].off = off
+            off += ps[k].size
+
+        self.procs[usize(pi)].params = ps
+        self.procs[usize(pi)].pbytes = off
+        Ok(())
+    end formal_params
+
+    // Compiles procedure `pi`'s block in its own frame and scope.
+    proc_body(*self, pi: int) -> Result[unit, CError]
+        val saved_level = self.level
+        val saved_cur = self.cur
+        val saved_next = self.next_local
+        val saved_max = self.max_local
+        val saved_code = self.code
+        val pr = self.procs[usize(pi)]
+
+        self.level = pr.level
+        self.cur = pi
+        self.next_local = 8
+        self.max_local = 8
+        self.code = pr.code
+        self.active.push(pi)
+        self.open_scope()
+
+        if pr.result >= 0 then self.procs[usize(pi)].res_off = self.alloc(self.size(pr.result))
+
+        for prm in pr.params
+            val pp = pr.pos
+
+            prm.mode match
+                PVar -> self.declare(Sym(prm.name, SVar, ty = prm.ty, level = pr.level, off = prm.off, fix = pi, indirect = true), pp)?
+                PProc -> self.declare(Sym(prm.name, SFormalProc, level = pr.level, off = prm.off, fix = pi), pp)?
+                PFunc -> self.declare(Sym(prm.name, SFormalFunc, ty = prm.ty, level = pr.level, off = prm.off, fix = pi), pp)?
+                PValue ->
+                    val k = self.kind(prm.ty)
+
+                    if k == KArray || k == KRecord
+                        // Passed as an address and copied into a local.
+                        val local = self.alloc(self.size(prm.ty))
+
+                        self.emit(s"LLA $local")
+                        self.emit_off("LDL", prm.off, pi)
+                        self.emit(s"MOV ${self.size(prm.ty)}")
+                        self.declare(Sym(prm.name, SVar, ty = prm.ty, level = pr.level, off = local), pp)?
+                    else
+                        self.declare(Sym(prm.name, SVar, ty = prm.ty, level = pr.level, off = prm.off, fix = pi), pp)?
+
+        self.block(pi)?
+
+        if pr.result >= 0
+            if !self.procs[usize(pi)].assigned then return fail(pr.pos, s"the function '${pr.name}' never assigns its result")
+
+            val r = self.procs[usize(pi)].res_off
+
+            if pr.result == T_REAL
+                self.emit(s"LLA $r")
+                self.emit("LDM 2")
+                self.emit("RET 2")
+            else
+                self.emit(s"LDL $r")
+                self.emit("RET 1")
+        else
+            self.emit("RET 0")
+
+        if self.procs.len() > 255 then return fail(pr.pos, "a program has at most 255 procedures and functions, its own block included")
+
+        self.procs[usize(pi)].locals = self.max_local - 8
+        self.order.push(pi)
+        self.close_scope()
+        self.active.truncate(self.active.len() - 1)
+        self.level = saved_level
+        self.cur = saved_cur
+        self.next_local = saved_next
+        self.max_local = saved_max
+        self.code = saved_code
+        Ok(())
+    end proc_body
+end Compiler

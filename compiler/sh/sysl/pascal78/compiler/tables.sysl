@@ -1,0 +1,208 @@
+module sh.sysl.pascal78.compiler
+
+// The compiler's tables: types, symbols, procedures, labels, and the instructions generated for each
+// procedure. Every reference between them is an index, so none of them is recursive.
+
+import sysl.buf.{Buf, buf}
+
+// What a type is.
+enum Kind
+    KInt
+    KReal
+    KBool
+    KChar
+    KEnum
+    KSub
+    KArray
+    KRecord
+    KSet
+    KPtr
+    KFile
+    // The type of `nil`, which is every pointer type's.
+    KNil
+end Kind
+
+// A record field: its offset in the record, and whether a packed record holds it in one byte.
+struct Field
+    name: string
+    ty: int
+    off: int
+    byte: bool
+
+// One variant of a record's variant part: its case constants, the record's size with this variant
+// selected (its own nested variant part at its largest), and its nested variant part, -1 for none.
+struct Variant
+    labels: Buf[int]
+    size: int
+    sub: int
+
+// A record's variant part: the tag's type and the variants.
+struct VariantPart
+    tag: int
+    variants: Buf[Variant]
+
+// A type.
+struct Type
+    kind: Kind
+    name: string = ""
+    // An ordinal's bounds (integer, char, boolean, an enumeration, a subrange).
+    lo: int = 0
+    hi: int = 0
+    // A subrange's host type; any other type's own number.
+    host: int = -1
+    // An array's or file's component, a set's base, a pointer's target.
+    elem: int = -1
+    // An array's index type.
+    index: int = -1
+    packed: bool = false
+    // The bytes a variable of the type takes.
+    size: int = 2
+    // A record's fields, every variant's included, and its variant part (-1 for none).
+    fields: Buf[Field] = buf()
+    variant: int = -1
+end Type
+
+// What a name denotes.
+enum SK
+    SConst
+    SType
+    SVar
+    SProc
+    SFunc
+    SStdProc
+    SStdFunc
+    // A procedure or function parameter: two words, the static link and the procedure.
+    SFormalProc
+    SFormalFunc
+    SLabel
+    // The record a `with` statement opened; its fields are found through it.
+    SWith
+    // A program parameter other than `input` and `output`: an external file, which waits for the
+    // file services.
+    SExtFile
+end SK
+
+// A declared name.
+struct Sym
+    name: string
+    kind: SK
+    ty: int = -1
+    // A variable's (or with-record's) frame: its block's level and its offset from MP.
+    level: int = 0
+    off: int = 0
+    // For a parameter, the procedure whose parameter area holds it: its offset is then from the start
+    // of the parameters, known only when that procedure's locals are.
+    fix: int = -1
+    // A variable parameter, or a with-record reached through an address: the slot holds the address.
+    indirect: bool = false
+    // A constant's value.
+    ival: int = 0
+    rval: f32 = 0.0
+    sval: string = ""
+    // A procedure's number in the table, a standard procedure's or function's id, a label's index.
+    proc: int = -1
+end Sym
+
+// How a parameter is passed.
+enum PM
+    PValue
+    PVar
+    PProc
+    PFunc
+
+struct Param
+    name: string
+    ty: int
+    mode: PM
+    // Its offset from the start of the parameter area.
+    off: int
+    size: int
+
+// A declared procedure or function.
+struct ProcInfo
+    name: string
+    // Its name in the p-code text.
+    asm: string
+    level: int
+    params: Buf[Param]
+    result: int = -1
+    pbytes: int = 0
+    // The bytes of locals, known once its body is compiled.
+    locals: int = 0
+    forward: bool = false
+    defined: bool = false
+    // A function's result slot, and whether its body assigns it.
+    res_off: int = 0
+    assigned: bool = false
+    code: Buf[Ins] = buf()
+    pos: usize = 0
+end ProcInfo
+
+// One line of p-code text. A parameter's offset is only known once its procedure's locals are, so an
+// instruction that names one carries the procedure (`fix`) and the offset within its parameters; the
+// line is written with `8 + L + off` appended.
+struct Ins
+    text: string
+    fix: int = -1
+    off: int = 0
+
+// A Pascal label: its number, its name in the p-code, the level of the block declaring it, and what
+// the rule against jumping into a structured statement needs — the nest of statements it prefixes and
+// the gotos seen before it.
+struct LabelInfo
+    num: int
+    asm: string
+    level: int
+    defined: bool = false
+    path: Buf[int] = buf()
+    pending: Buf[Pending] = buf()
+    // The depth of its block's statement part in the nest.
+    base: int = 0
+    // A goto from a procedure inside its block: the label must then prefix a statement of that
+    // statement part itself.
+    nonlocal: bool = false
+    nonlocal_pos: usize = 0
+    used: bool = false
+    used_pos: usize = 0
+
+// A goto seen before its label: where it was and the nest of statements it sits in.
+struct Pending
+    path: Buf[int]
+    pos: usize
+
+// Where an operand's value is.
+enum Mode
+    // A constant, not yet generated.
+    MConst
+    // On the stack.
+    MStack
+    // A variable at a frame offset, not yet loaded.
+    MVar
+    // A variable whose address is on the stack, plus `off`.
+    MAddr
+
+// An operand as an expression or designator is compiled.
+struct Item
+    mode: Mode
+    ty: int
+    ival: int = 0
+    rval: f32 = 0.0
+    sval: string = ""
+    level: int = 0
+    off: int = 0
+    fix: int = -1
+    // A component of a packed variable held in one byte.
+    byte: bool = false
+    // The symbol of a whole variable, -1 for any other operand.
+    sym: int = -1
+end Item
+
+// The standard types' numbers.
+val T_INT = 0
+val T_REAL = 1
+val T_BOOL = 2
+val T_CHAR = 3
+val T_TEXT = 4
+val T_NIL = 5
+// The type of `[]`, compatible with every set type.
+val T_EMPTYSET = 6

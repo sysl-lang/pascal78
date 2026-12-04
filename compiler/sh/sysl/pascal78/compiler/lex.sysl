@@ -1,0 +1,178 @@
+module sh.sysl.pascal78.compiler
+
+// The Report's lexical rules (chapter 3 of the Report): identifiers and word symbols in either case,
+// unsigned integers and reals, character strings between apostrophes with `''` for one, the special
+// symbols and their alternatives (`(.` `.)` for brackets, `@` for `^`), and comments in `{ }` or
+// `(* *)`, which do not nest.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{parse_f32, from_utf8_lossy}
+import sh.sysl.parsing.{Scanner, is_alnum, is_alpha, is_digit, scanner_of}
+
+// What a token is.
+enum TK
+    // An identifier, lowered.
+    TIdent
+    // An unsigned integer, 0..maxint.
+    TInt
+    // An unsigned real.
+    TReal
+    // A character string; one of length 1 is a char constant.
+    TStr
+    // A word symbol (lowered) or a special symbol.
+    TSym
+    // The end of the text.
+    TEof
+
+// One token and where it starts.
+struct Token
+    kind: TK
+    text: string
+    ival: int = 0
+    rval: f32 = 0.0
+    pos: usize = 0
+
+// A compile error: where (a byte offset in the source) and what, in the Report's terms.
+struct CError derives Eq
+    pos: usize
+    msg: string
+
+// The word symbols.
+val WORDS: [35]string = ["and", "array", "begin", "case", "const", "div", "do", "downto", "else", "end",
+    "file", "for", "function", "goto", "if", "in", "label", "mod", "nil", "not", "of", "or", "packed",
+    "procedure", "program", "record", "repeat", "set", "then", "to", "type", "until", "var", "while",
+    "with"]
+
+private is_word(w: string) -> bool
+    for k in WORDS
+        if k == w then return true
+
+    false
+
+private lower(c: u8) -> u8 = if c >= u8('A') && c <= u8('Z') then c + 32 else c
+
+// The tokens of `text`, ending with one `TEof`.
+lex(text: string) -> Result[Buf[Token], CError]
+    var s = scanner_of(text)
+    var out: Buf[Token] = buf()
+    val b = text.bytes
+
+    loop
+        s.skip_space()
+
+        val at = s.offset
+
+        s.skip_block_comment("{".bytes, "}".bytes, false) match
+            Ok(true) -> continue
+            Ok(false) -> ()
+            Err(_) -> return Err(CError(at, "this comment is not closed"))
+
+        s.skip_block_comment("(*".bytes, "*)".bytes, false) match
+            Ok(true) -> continue
+            Ok(false) -> ()
+            Err(_) -> return Err(CError(at, "this comment is not closed"))
+
+        val c = s.peek() match
+            Some(c) -> c
+            None ->
+                out.push(Token(TEof, "", pos = at))
+                return Ok(out)
+
+        if is_alpha(c)
+            s.accept_while(is_alnum)
+
+            var w: Buf[u8] = buf()
+
+            for i in at..<s.offset do w.push(lower(b[i]))
+
+            val word = from_utf8_lossy(w.view())
+
+            out.push(Token(if is_word(word) then TSym else TIdent, word, pos = at))
+        elif is_digit(c)
+            out.push(number(&s, b, at)?)
+        elif c == u8('\'')
+            out.push(quoted(&s, b, at)?)
+        else
+            out.push(Token(TSym, symbol(&s, at)?, pos = at))
+end lex
+
+// An unsigned number starting at `at`.
+private number(s: *Scanner, b: []const u8, at: usize) -> Result[Token, CError]
+    s.accept_while(is_digit)
+
+    var real = false
+
+    if s.peek() == Some(u8('.')) && s.peek_at(1).map(is_digit).unwrap_or(false)
+        s.skip(1)
+        s.accept_while(is_digit)
+        real = true
+
+    if s.peek() == Some(u8('e')) || s.peek() == Some(u8('E'))
+        val sign = s.peek_at(1) == Some(u8('+')) || s.peek_at(1) == Some(u8('-'))
+        val first = s.peek_at(if sign then 2 else 1)
+
+        if first.map(is_digit).unwrap_or(false)
+            s.skip(if sign then 2 else 1)
+            s.accept_while(is_digit)
+            real = true
+
+    val text = from_utf8_lossy(b[at..<s.offset])
+
+    if real
+        val x = parse_f32(text).unwrap_or(f32(0.0))
+
+        if !x.is_finite() then return Err(CError(at, s"the real constant $text is too large"))
+
+        return Ok(Token(TReal, text, rval = x, pos = at))
+
+    var v = 0
+
+    for i in at..<s.offset
+        v = v * 10 + int(b[i] - u8('0'))
+
+        if v > 32767 then return Err(CError(at, s"the integer constant $text exceeds maxint (32767)"))
+
+    Ok(Token(TInt, text, ival = v, pos = at))
+end number
+
+// A character string starting at `at`, `''` standing for one apostrophe.
+private quoted(s: *Scanner, b: []const u8, at: usize) -> Result[Token, CError]
+    s.skip(1)
+
+    var bytes: Buf[u8] = buf()
+
+    loop
+        val c = s.next() match
+            Some(c) -> c
+            None -> return Err(CError(at, "this string is not closed"))
+
+        if c == u8('\n') then return Err(CError(at, "this string is not closed on its line"))
+
+        if c == u8('\'')
+            if s.peek() == Some(u8('\''))
+                s.skip(1)
+                bytes.push(c)
+            else
+                break
+        else
+            bytes.push(c)
+
+    if bytes.len() == 0 then return Err(CError(at, "a string has at least one character"))
+
+    Ok(Token(TStr, from_utf8_lossy(bytes.view()), ival = int(bytes[0]), pos = at))
+end quoted
+
+// A special symbol, spelled as the parser asks for it.
+private symbol(s: *Scanner, at: usize) -> Result[string, CError]
+    for two in [":=", "..", "<=", ">=", "<>"]
+        if s.accept_seq(two.bytes) then return Ok(two)
+
+    if s.accept_seq("(.".bytes) then return Ok("[")
+    if s.accept_seq(".)".bytes) then return Ok("]")
+    if s.accept(u8('@')) then return Ok("^")
+
+    for one in ["+", "-", "*", "/", "=", "<", ">", "(", ")", "[", "]", ".", ",", ":", ";", "^"]
+        if s.accept_seq(one.bytes) then return Ok(one)
+
+    Err(CError(at, s"the character '${from_utf8_lossy(s.rest()[0..<1])}' is not a Pascal symbol"))
+end symbol

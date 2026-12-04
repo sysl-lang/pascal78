@@ -132,9 +132,10 @@ level 1 with no parameters, as a call with static link 0 and dynamic link 0.
 [F+7]`, `PC ← t`. Every frame below F is abandoned.
 
 **Variable parameters** are addresses: the caller pushes the variable's address (`LLA`, `LGA`, `LIA`,
-`IXA`, `INCA` …) and the callee reads through it (`LDL o; IND 0`). A value parameter of more than two
-words (an array, a record, a set) is also passed as an address and copied by the callee into a local
-with `MOV` — the compiler's convention, not the machine's.
+`IXA`, `INCA` …) and the callee reads through it (`LDL o; IND 0`). A value parameter that is an
+array or a record is also passed as an address and copied by the callee into a local with `MOV`; a
+real is passed as its two words and a set as its sixteen, which the callee uses where they lie — the
+compiler's convention, not the machine's.
 
 **A procedure value** — a procedure or function passed as a parameter — is two words, pushed by `LPA`
 or `LXPA`: the static link the call will use (below), then `SEG × 256 + PROC` (on top). `CALLF` pops
@@ -438,6 +439,7 @@ value is written) except where a row says otherwise.
 | 10 | `RLN` | → | `readln`: skip through the next line end, or to the end of input |
 | 11 | `EOF` | → b | true when no byte is left |
 | 12 | `EOL` | → b | true when the next byte is a line end or none is left |
+| 13 | `PKC` | → c | the next char without reading it (`input^`): a line end is a space; at the end of input traps `EOF` |
 | 16 | `SQT` | r → r' | `sqrt`; r < 0 traps `REALDOMAIN` (−0 gives −0) |
 | 17 | `SIN` | r → r' | `sin` |
 | 18 | `COS` | r → r' | `cos` |
@@ -445,7 +447,7 @@ value is written) except where a row says otherwise.
 | 20 | `LN` | r → r' | `ln`; r ≤ 0 traps `REALDOMAIN` |
 | 21 | `ATN` | r → r' | `arctan` |
 
-Services 32–63 are reserved for files (each taking the address of a file variable); 13–15 and 22–31
+Services 32–63 are reserved for files (each taking the address of a file variable); 14–15 and 22–31
 for more console and arithmetic services. Any other n traps `SERVICE`.
 
 **The floating form** rounds r's exact value to max(w, 8) − 6 significant digits, ties to even, then

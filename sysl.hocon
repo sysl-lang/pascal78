@@ -12,4 +12,4 @@
 //
 //     sysl test .
 
-workspace = ["pcode", "pmachine"]
+workspace = ["pcode", "compiler", "pmachine"]

@@ -38,6 +38,15 @@ io_characters_read_a_line_end_as_a_space()
     assert_eq(reads(s"$c | $c", "a"), "a!EOF")
 
 @test
+io_a_peek_reads_nothing_and_shows_a_line_end_as_a_space()
+    val p = "CSP PKC | LDCB 1 | CSP WRC"
+    val c = "CSP RDC | LDCB 1 | CSP WRC"
+
+    assert_eq(reads(s"$p | $p | $c | $p | $c | $p", "a\nb"), "aaa  b")
+    assert_eq(reads(s"$c | $p", "a"), "a!EOF")
+    assert_eq(reads(p, ""), "!EOF")
+
+@test
 io_eof_and_eoln()
     val state = "CSP EOF | LDCB 1 | CSP WRB | CSP EOL | LDCB 1 | CSP WRB"
 

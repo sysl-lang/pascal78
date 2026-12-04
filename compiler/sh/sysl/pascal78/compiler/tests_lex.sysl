@@ -1,0 +1,60 @@
+module sh.sysl.pascal78.compiler
+@tests
+
+// The lexical rules.
+
+private kinds(src: string) -> string
+    lex(src) match
+        Ok(ts) ->
+            var out = ""
+
+            for t in ts
+                val k = t.kind match
+                    TIdent -> "id"
+                    TInt -> "int"
+                    TReal -> "real"
+                    TStr -> "str"
+                    TSym -> "sym"
+                    TEof -> "eof"
+
+                out = out + s"$k:${t.text} "
+
+            out
+        Err(e) -> s"error at ${e.pos}: ${e.msg}"
+
+@test
+lex_words_are_any_case_and_identifiers_lowered()
+    assert_eq(kinds("BEGIN Foo eNd"), "sym:begin id:foo sym:end eof: ")
+
+@test
+lex_numbers_and_the_range_symbol()
+    assert_eq(kinds("1..10 2.5 3e2 4.0E-1 7"), "int:1 sym:.. int:10 real:2.5 real:3e2 real:4.0E-1 int:7 eof: ")
+
+@test
+lex_strings_double_their_apostrophe()
+    assert_eq(kinds("'it''s' 'a'"), "str:it's str:a eof: ")
+
+@test
+lex_comments_of_both_forms_are_skipped()
+    assert_eq(kinds("a { x } b (* y *) c"), "id:a id:b id:c eof: ")
+
+@test
+lex_alternative_symbols()
+    assert_eq(kinds("(. 1 .) @ := <> <= >="), "sym:[ int:1 sym:] sym:^ sym::= sym:<> sym:<= sym:>= eof: ")
+
+@test
+lex_errors()
+    assert_eq(kinds("{ open"), "error at 0: this comment is not closed")
+    assert_eq(kinds("(* open"), "error at 0: this comment is not closed")
+    assert_eq(kinds("x := 'abc"), "error at 5: this string is not closed")
+    assert_eq(kinds("''"), "error at 0: a string has at least one character")
+    assert_eq(kinds("32768"), "error at 0: the integer constant 32768 exceeds maxint (32767)")
+    assert_eq(kinds("32767"), "int:32767 eof: ")
+    assert_eq(kinds("a ! b"), "error at 2: the character '!' is not a Pascal symbol")
+    assert_eq(kinds("1e99"), "error at 0: the real constant 1e99 is too large")
+
+@test
+lex_hello_compiles()
+    val t = pcode_of("program hello(output);\nbegin\n  writeln('Hello, world')\nend.\n")
+
+    assert(t.contains("CSP WRS"))

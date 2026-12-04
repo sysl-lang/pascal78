@@ -1,0 +1,19 @@
+module sh.sysl.pascal78.compiler
+@tests
+
+// What the compiler's tests are written with: a program compiled, and the error it gives.
+
+// The error compiling `src` gives, as `line:col: message`; "ok" when it compiles.
+errs(src: string) -> string
+    compile("t.pas", src) match
+        Ok(_) -> "ok"
+        Err(e) -> if e.starts_with("t.pas:") then e[6..<e.bytes.len] else e
+
+// The p-code text of `src`, which must compile.
+pcode_of(src: string) -> string
+    compile_text(src) match
+        Ok(t) -> t
+        Err(e) -> panic(located("t.pas", src, e))
+
+// A program whose block is `decls` and then `body` as its statement part.
+prog(decls: string, body: string) -> string = s"program t(input, output);\n$decls\nbegin\n$body\nend.\n"
