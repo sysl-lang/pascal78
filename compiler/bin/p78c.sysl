@@ -8,7 +8,10 @@ import sysl.text.from_utf8_lossy
 import pcode.sh.sysl.pascal78.pcode.write
 import sh.sysl.pascal78.compiler.{compile, compile_text, located}
 
-private val usage = "usage: p78c <prog.pas> [-o <out.p78>] [-S]"
+private val usage = "usage: p78c <prog.pas> [-o <out>] [-S]\n" +
+                    "  compiles prog.pas to the p-code file prog.p78\n" +
+                    "  -o <out>  write to <out> instead\n" +
+                    "  -S        write the p-code as assembler text (prog.pa) instead of the code file"
 
 private fail(message: string) -> never
     eprints(s"${message}\n")
