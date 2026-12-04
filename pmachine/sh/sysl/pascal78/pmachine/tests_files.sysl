@@ -205,3 +205,6 @@ files_every_misuse_traps()
 files_the_trap_report_names_the_file_traps()
     assert_eq(trap_name(19), "FILEMODE")
     assert_eq(trap_name(20), "FILEIO")
+    // The services around the file services' range are undefined.
+    assert_eq(fshows("CSP 31"), "!SERVICE")
+    assert_eq(fshows("CSP 52"), "!SERVICE")

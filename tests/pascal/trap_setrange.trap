@@ -1,1 +1,1 @@
-p-machine trap: SETRANGE at segment 0 proc 1 pc 0x0021 op 0x51
+p-machine trap: SETRANGE at segment 0 proc 1 pc 0x0027 op 0x51

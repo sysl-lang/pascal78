@@ -3,8 +3,12 @@ module sh.sysl.pascal78.pmachine
 
 // The conformance programs under `tests/pcode/`, the oracle every p-machine is held to: each `X.pa`
 // is assembled and run over `X.in` (or no input), and must write exactly `X.out` and end with
-// exactly the trap report in `X.trap`, or halt where there is none.
+// exactly the trap report in `X.trap`, or halt where there is none. Its external files are `X.F` for
+// the name `F` (absent: the file does not exist), and each `X.F.out` is what file `F` must hold after
+// the run (`docs/pcode.md` § 11).
 
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.text.from_utf8_lossy
 
 val PROGRAMS = embed_dir("../../../../../tests/pcode")
@@ -16,8 +20,26 @@ private file(name: string) -> Option[string]
 
     None
 
+// The external files of `stem`: `<stem>.F` as file F, for every F but the console's and the trap's.
+private external(stem: string) -> Map[string, Buf[u8]]
+    var m: Map[string, Buf[u8]] = map()
+
+    for f in PROGRAMS
+        if !f.path.starts_with(s"$stem.") then continue
+
+        val name = f.path[stem.bytes.len + 1..<f.path.bytes.len]
+
+        if name.index_of(".").is_some() || name == "pa" || name == "in" || name == "out" || name == "trap" then continue
+
+        var b: Buf[u8] = buf()
+
+        b.extend(f.bytes)
+        m.put(name, b)
+
+    m
+
 @test
-cnf_every_program_writes_its_output_and_traps_as_written()
+cnf_every_program_writes_its_output_and_files_and_traps_as_written()
     var ran_any = 0
 
     for f in PROGRAMS
@@ -28,7 +50,7 @@ cnf_every_program_writes_its_output_and_traps_as_written()
             Some(t) -> t
             None -> panic(s"tests/pcode/$stem.pa has no $stem.out")
         val want_trap = file(s"$stem.trap").unwrap_or("")
-        val r = run_source(from_utf8_lossy(f.bytes), file(s"$stem.in").unwrap_or("").bytes, 10_000_000) match
+        val r = run_source_with_files(from_utf8_lossy(f.bytes), file(s"$stem.in").unwrap_or("").bytes, external(stem), 10_000_000) match
             Ok(r) -> r
             Err(e) -> panic(s"tests/pcode/$stem.pa: $e")
         val got_trap = r.outcome match
@@ -38,7 +60,18 @@ cnf_every_program_writes_its_output_and_traps_as_written()
 
         assert_eq(s"$stem:\n${r.output}", s"$stem:\n$want_out")
         assert_eq(s"$stem: $got_trap", s"$stem: $want_trap")
+
+        for g in PROGRAMS
+            if !g.path.starts_with(s"$stem.") || !g.path.ends_with(".out") || g.path == s"$stem.out" then continue
+
+            val name = g.path[stem.bytes.len + 1..<g.path.bytes.len - 4]
+            val got = r.files.get(name) match
+                Some(b) -> from_utf8_lossy(b.view())
+                None -> "(no file)"
+
+            assert_eq(s"$stem, file $name:\n$got", s"$stem, file $name:\n${from_utf8_lossy(g.bytes)}")
+
         ran_any += 1
 
-    assert_eq(ran_any, 18)
-end cnf_every_program_writes_its_output_and_traps_as_written
+    assert_eq(ran_any, 22)
+end cnf_every_program_writes_its_output_and_files_and_traps_as_written

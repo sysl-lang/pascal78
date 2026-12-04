@@ -1,0 +1,19 @@
+; get past the end of a file traps EOF: an internal textfile holding one char, read twice.
+.proc main 1 0 8
+    LLA 8
+    LDCB 0
+    CSP FRWR
+    LLA 8
+    LDCB 'a'
+    LDCB 1
+    CSP FWRC
+    LLA 8
+    LDCB 0
+    CSP FRST
+    LLA 8
+    CSP FRDC
+    LDCB 1
+    CSP WRC
+    LLA 8
+    CSP FGET
+    RET 0

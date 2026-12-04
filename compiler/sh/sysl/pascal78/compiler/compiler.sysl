@@ -105,8 +105,10 @@ struct Compiler
 
     has_input: bool = false
     has_output: bool = false
-    // The global slot of `output^`.
-    outbuf: int = 8
+    // The program parameters other than `input` and `output`: each name, with its place in `ival`.
+    externals: Buf[Sym] = buf()
+    // The global slot of `output^`, the buffer of output's file variable.
+    outbuf: int = 0
 end Compiler
 
 // A compiler over `toks` with the standard names declared.
@@ -117,7 +119,7 @@ new_compiler(toks: Buf[Token]) -> Compiler
     c.types.push(Type(KReal, "real", host = T_REAL, size = 4))
     c.types.push(Type(KBool, "boolean", lo = 0, hi = 1, host = T_BOOL))
     c.types.push(Type(KChar, "char", lo = 0, hi = 255, host = T_CHAR))
-    c.types.push(Type(KFile, "text", host = T_TEXT, elem = T_CHAR))
+    c.types.push(Type(KFile, "text", host = T_TEXT, elem = T_CHAR, size = 8))
     c.types.push(Type(KNil, "nil", host = T_NIL))
     c.types.push(Type(KSet, "set", host = T_EMPTYSET, size = 32))
 

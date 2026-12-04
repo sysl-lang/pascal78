@@ -77,9 +77,6 @@ enum SK
     SLabel
     // The record a `with` statement opened; its fields are found through it.
     SWith
-    // A program parameter other than `input` and `output`: an external file, which waits for the
-    // file services.
-    SExtFile
 end SK
 
 // A declared name.

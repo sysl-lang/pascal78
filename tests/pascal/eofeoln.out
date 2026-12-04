@@ -1,0 +1,6 @@
+eof T eoln T: |
+eof F eoln F: ab|
+eof F eoln T: [n][n]x[n]|
+after readln: eof T
+readln at the end stays there: eof T
+1 eoln F; 2 eoln T; 3 eoln T; 4 eoln T; sum 10

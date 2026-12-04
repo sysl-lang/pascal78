@@ -95,6 +95,12 @@ pco_every_operand_form_encodes()
     assert_eq(code("XJP -1 1 a b a | a: | b: | NOP"), "72 FF FF 01 00 00 00 00 00 00 00 00")
     assert_eq(code("XJP 0 1 a b | a: | NOP | b:"), "72 00 00 01 00 00 00 01 00 00")
     assert_eq(code(".byte 0xFF 1 | ldcb 'A'"), "FF 01 02 41")
+    // The file services are 32..51 and the file traps 19 and 20 (§§ 5, 9).
+    assert_eq(code("CSP FSTD | CSP FEXT | CSP FRST | CSP FRWR | CSP FGET | CSP FPUT | CSP FBUF | CSP FEOF | CSP FEOL | CSP FWRC"),
+        "88 20 88 21 88 22 88 23 88 24 88 25 88 26 88 27 88 28 88 29")
+    assert_eq(code("CSP FWRI | CSP FWRS | CSP FWRB | CSP FWRR | CSP FWRF | CSP FWLN | CSP FRDC | CSP FRDI | CSP FRDR | CSP FRLN"),
+        "88 2A 88 2B 88 2C 88 2D 88 2E 88 2F 88 30 88 31 88 32 88 33")
+    assert_eq(code("TRP FILEMODE | TRP FILEIO | CSP 52"), "89 13 89 14 88 34")
 
 @test
 pco_the_pool_takes_every_kind_of_constant()
@@ -152,7 +158,7 @@ pco_every_conformance_program_round_trips()
         round_trips(p.path, assemble(from_utf8_lossy(p.bytes)).unwrap())
         n += 1
 
-    assert_eq(n, 18)
+    assert_eq(n, 22)
 
 // One instruction of every opcode, with operands each form accepts.
 private all_opcodes() -> string

@@ -1,8 +1,20 @@
 module sh.sysl.pascal78.compiler
 
-// The standard procedures and functions (the Report's chapter 10 and its appendix A) on the console
-// files `input` and `output`. Files other than those two wait for the file services, so `reset`,
-// `rewrite` and a file other than `input` or `output` are refused.
+// The standard procedures and functions (the Report's chapters 10 and 12 and its appendix A). The
+// file procedures work on any file variable through the file services (`docs/pcode.md` § 9, Files);
+// on `input` and `output` named as such they use the console services, which are the same services
+// on those two files without the address.
+
+// A file a standard procedure works on: `input` or `output` by name (`std`), or any other file
+// variable, whose address is pushed again from where it is (a whole variable at `level`/`off`/`fix`)
+// or from the local `off` it was saved in (`saved`).
+struct FileRef
+    std: int = 0
+    ty: int = T_TEXT
+    level: int = 0
+    off: int = 0
+    fix: int = -1
+    saved: bool = false
 
 impl Compiler
     need_input(self, pos: usize) -> Result[unit, CError]
@@ -15,38 +27,101 @@ impl Compiler
 
         Ok(())
 
-    // The standard file the identifier at the cursor names, consumed: `F_INPUT`, `F_OUTPUT`, or 0
-    // when it does not name a file (and nothing is consumed).
-    file_at(*self) -> Result[int, CError]
+    // A textfile: a file of char (`text` among them).
+    is_text(self, t: int) -> bool = t >= 0 && self.kind(t) == KFile && self.ty(t).elem == T_CHAR
+
+    // Whether type `t` is a file or holds one, so it is never a value.
+    has_file(self, t: int) -> bool
+        if t < 0 then return false
+
+        val y = self.ty(t)
+
+        y.kind match
+            KFile -> true
+            KArray -> self.has_file(y.elem)
+            KRecord ->
+                for f in y.fields
+                    if self.has_file(f.ty) then return true
+
+                false
+            else false
+
+    // The standard file the whole variable `d` is, `F_INPUT` or `F_OUTPUT`, or 0.
+    std_file(self, d: Item) -> int
+        if d.sym < 0 || d.mode != MVar then return 0
+
+        val s = self.syms[usize(d.sym)]
+
+        if s.kind == SVar && (s.proc == F_INPUT || s.proc == F_OUTPUT) then s.proc else 0
+
+    // The file variable `d` as a `FileRef`: a whole variable is reached again where it is; any other
+    // has its address computed once and saved in a local.
+    file_ref(*self, d: Item) -> FileRef
+        val std = self.std_file(d)
+
+        if d.mode == MVar then return FileRef(std = std, ty = d.ty, level = d.level, off = d.off, fix = d.fix)
+
+        self.addr(d)
+
+        val tmp = self.alloc(2)
+
+        self.frame_op("ST", self.level, tmp, -1)
+        FileRef(ty = d.ty, level = self.level, off = tmp, saved = true)
+
+    // Pushes the address of the file `f`.
+    push_file(*self, f: FileRef)
+        if f.saved then self.frame_op("LD", f.level, f.off, -1) else self.frame_op("LA", f.level, f.off, f.fix)
+
+    // The file the first parameter at the cursor names, consumed, when it is a file variable followed
+    // by `,` or `)`; otherwise nothing is consumed or generated.
+    file_first(*self) -> Result[Option[FileRef], CError]
         val t = self.tok()
 
-        if t.kind != TIdent then return Ok(0)
+        if t.kind != TIdent then return Ok(None)
 
-        self.lookup(t.text) match
-            Some(f) ->
-                val s = self.syms[usize(f.sym)]
+        val named = self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
 
-                if f.field < 0 && s.kind == SVar && s.ty == T_TEXT && self.toks[self.at + 1].text != "^"
-                    self.next()
-                    return Ok(s.proc)
+        if !named then return Ok(None)
 
-                if f.field < 0 && s.kind == SVar && s.ty != T_TEXT && s.ty >= 0 && self.kind(s.ty) == KFile
-                    return fail(t.pos, "files other than input and output are not supported yet")
-            None -> ()
+        val at = self.at
+        val mark = self.code.len()
+        // A designator that is no variable here (`input^`) is compiled again as what it is.
+        val d = self.designator() match
+            Ok(d) -> d
+            Err(_) ->
+                self.at = at
+                self.code.truncate(mark)
+                return Ok(None)
 
-        Ok(0)
+        if self.kind(d.ty) == KFile && (self.is(",") || self.is(")"))
+            if self.std_file(d) == F_INPUT then self.need_input(t.pos)?
+            if self.std_file(d) == F_OUTPUT then self.need_output(t.pos)?
 
-    // `(input)` or `(output)` as the whole parameter list, or none: the file named, or `dflt`.
-    file_param(*self, dflt: int, what: string) -> Result[int, CError]
-        if !self.accept("(") then return Ok(dflt)
+            return Ok(Some(self.file_ref(d)))
+
+        self.at = at
+        self.code.truncate(mark)
+        Ok(None)
+
+    // `(f)` for a procedure or function taking one file, or the default `dflt` (`F_INPUT` or
+    // `F_OUTPUT`) when `optional` and there is no parameter list.
+    file_param(*self, what: string, optional: bool, dflt: int, pos: usize) -> Result[FileRef, CError]
+        if optional && !self.is("(")
+            if dflt == F_INPUT then self.need_input(pos)? else self.need_output(pos)?
+
+            return Ok(FileRef(std = dflt))
+
+        if !self.is("(") then return fail(self.pos(), s"'(' and a file expected${self.found()}")
+
+        self.next()
 
         val p = self.pos()
-        val f = self.file_at()?
 
-        if f == 0 then return fail(p, s"$what takes a file")
-
-        self.expect(")")?
-        Ok(f)
+        self.file_first()? match
+            Some(f) ->
+                self.expect(")")?
+                Ok(f)
+            None -> fail(p, s"$what takes a file variable")
 
     std_proc(*self, id: int, pos: usize) -> Result[unit, CError]
         if id == SP_READ || id == SP_READLN then return self.std_read(id == SP_READLN, pos)
@@ -55,78 +130,89 @@ impl Compiler
         if id == SP_PACK then return self.std_pack()
         if id == SP_UNPACK then return self.std_unpack()
 
+        val name = if id == SP_RESET then "reset" elif id == SP_REWRITE then "rewrite" elif id == SP_PAGE then "page" elif id == SP_GET then "get" else "put"
+        val f = self.file_param(name, id == SP_PAGE, F_OUTPUT, pos)?
+
         if id == SP_RESET || id == SP_REWRITE
-            return fail(pos, s"'${if id == SP_RESET then "reset" else "rewrite"}' applies to files other than input and output, which are not supported yet")
+            if f.std != 0 then return fail(pos, s"$name cannot be applied to input or output, which the program heading opens")
 
-        if id == SP_PAGE
-            if self.file_param(F_OUTPUT, "page")? != F_OUTPUT then return fail(pos, "page applies to output")
+            self.push_file(f)
+            self.push_int(if self.is_text(f.ty) then 0 else self.size(self.ty(f.ty).elem))
+            self.emit(if id == SP_RESET then "CSP FRST" else "CSP FRWR")
+        elif id == SP_PAGE
+            if f.std == F_INPUT then return fail(pos, "input cannot be written")
+            if !self.is_text(f.ty) then return fail(pos, s"page applies to a textfile, not ${self.type_name(f.ty)}")
 
-            self.need_output(pos)?
+            if f.std == 0 then self.push_file(f)
+
             self.emit("LDCB 12")
             self.emit("LDCB 1")
-            self.emit("CSP WRC")
-            return Ok(())
+            self.emit(if f.std == 0 then "CSP FWRC" else "CSP WRC")
+        elif id == SP_GET
+            if f.std == F_OUTPUT then return fail(pos, "output cannot be read")
 
-        if !self.is("(") then return fail(self.pos(), s"'(' and a file expected${self.found()}")
-
-        val f = self.file_param(0, if id == SP_GET then "get" else "put")?
-
-        if id == SP_GET
-            if f != F_INPUT then return fail(pos, "get applies to input")
-
-            self.need_input(pos)?
-            self.emit("CSP RDC")
-            self.emit("DRP")
+            if f.std == F_INPUT
+                self.emit("CSP RDC")
+                self.emit("DRP")
+            else
+                self.push_file(f)
+                self.emit("CSP FGET")
         else
-            if f != F_OUTPUT then return fail(pos, "put applies to output")
+            if f.std == F_INPUT then return fail(pos, "input cannot be written")
 
-            self.need_output(pos)?
-            self.emit(s"LDG ${self.outbuf}")
-            self.emit("LDCB 1")
-            self.emit("CSP WRC")
+            if f.std == F_OUTPUT
+                self.emit(s"LDG ${self.outbuf}")
+                self.emit("LDCB 1")
+                self.emit("CSP WRC")
+            else
+                self.push_file(f)
+                self.emit("CSP FPUT")
 
         Ok(())
     end std_proc
 
-    // `read(v, …)` and `readln[(v, …)]`, from input.
+    // `read([f,] v, …)` and `readln[([f,] v, …)]`, from `f` or input.
     std_read(*self, ln: bool, pos: usize) -> Result[unit, CError]
-        self.need_input(pos)?
-
+        var f = FileRef(std = F_INPUT)
         var n = 0
+        var named = false
 
         if self.accept("(")
-            var first = true
+            self.file_first()? match
+                Some(g) ->
+                    f = g
+                    named = true
+                None -> ()
 
-            loop
-                val p = self.pos()
+            if f.std == F_OUTPUT then return fail(pos, "output cannot be read")
+            if ln && !self.is_text(f.ty) then return fail(pos, s"readln applies to a textfile, not ${self.type_name(f.ty)}")
 
-                if first
-                    val f = self.file_at()?
+            if !named || self.accept(",")
+                loop
+                    self.read_one(f)?
+                    n += 1
 
-                    if f == F_OUTPUT then return fail(p, "output cannot be read")
-
-                    if f == F_INPUT
-                        first = false
-
-                        if !self.accept(",") then break
-
-                        continue
-
-                first = false
-                self.read_one()?
-                n += 1
-
-                if !self.accept(",") then break
+                    if !self.accept(",") then break
 
             self.expect(")")?
 
-        if ln then self.emit("CSP RLN") elif n == 0 then return fail(pos, "read takes at least one variable")
+        if f.std == F_INPUT then self.need_input(pos)?
+
+        if ln
+            if f.std == F_INPUT
+                self.emit("CSP RLN")
+            else
+                self.push_file(f)
+                self.emit("CSP FRLN")
+        elif n == 0
+            return fail(pos, "read takes at least one variable")
 
         Ok(())
     end std_read
 
-    // One variable read: a char, an integer or a real, and a subrange of those checked.
-    read_one(*self) -> Result[unit, CError]
+    // One variable read from `f`: from a textfile a char, an integer or a real, and a subrange of
+    // those checked; from a file of T, the Report's `v := f^; get(f)`.
+    read_one(*self, f: FileRef) -> Result[unit, CError]
         val p = self.pos()
         val t = self.tok()
         val ok = t.kind == TIdent && self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
@@ -139,61 +225,78 @@ impl Compiler
             for v in self.fors
                 if v == d.sym then return fail(p, "a for statement's control variable cannot be read in its body")
 
+        if !self.is_text(f.ty)
+            if self.has_file(d.ty) then return fail(p, "a file cannot be assigned")
+
+            val elem = self.ty(f.ty).elem
+
+            if !self.simple_store(d) then self.addr(d)
+
+            self.push_file(f)
+            self.emit("CSP FBUF")
+            self.coerce(d.ty, Item(MAddr, elem), p)?
+
+            if self.simple_store(d) then self.frame_op("ST", d.level, d.off, d.fix) else self.store_through(d)
+
+            self.push_file(f)
+            self.emit("CSP FGET")
+            return Ok(())
+
         val h = self.host(d.ty)
         val svc = if h == T_CHAR then "RDC" elif h == T_INT then "RDI" elif d.ty == T_REAL then "RDR" else ""
 
         if svc == "" then return fail(p, s"read reads a char, an integer or a real, not ${self.type_name(d.ty)}")
 
-        if self.simple_store(d)
+        if !self.simple_store(d) then self.addr(d)
+
+        if f.std == F_INPUT
             self.emit(s"CSP $svc")
-
-            if h != T_REAL && self.needs_check(d.ty, h) then self.range_check(d.ty)
-
-            self.frame_op("ST", d.level, d.off, d.fix)
         else
-            self.addr(d)
-            self.emit(s"CSP $svc")
+            self.push_file(f)
+            self.emit(s"CSP F$svc")
 
-            if d.ty != T_REAL && self.needs_check(d.ty, h) then self.range_check(d.ty)
+        if h != T_REAL && self.needs_check(d.ty, h) then self.range_check(d.ty)
 
-            self.store_through(d)
+        if self.simple_store(d) then self.frame_op("ST", d.level, d.off, d.fix) else self.store_through(d)
 
         Ok(())
     end read_one
 
-    // `write(e, …)` and `writeln[(e, …)]`, to output.
+    // `write([f,] e, …)` and `writeln[([f,] e, …)]`, to `f` or output.
     std_write(*self, ln: bool, pos: usize) -> Result[unit, CError]
-        self.need_output(pos)?
-
+        var f = FileRef(std = F_OUTPUT)
         var n = 0
+        var named = false
 
         if self.accept("(")
-            var first = true
+            self.file_first()? match
+                Some(g) ->
+                    f = g
+                    named = true
+                None -> ()
 
-            loop
-                val p = self.pos()
+            if f.std == F_INPUT then return fail(pos, "input cannot be written")
+            if ln && !self.is_text(f.ty) then return fail(pos, s"writeln applies to a textfile, not ${self.type_name(f.ty)}")
 
-                if first
-                    val f = self.file_at()?
+            if !named || self.accept(",")
+                loop
+                    self.write_one(f)?
+                    n += 1
 
-                    if f == F_INPUT then return fail(p, "input cannot be written")
-
-                    if f == F_OUTPUT
-                        first = false
-
-                        if !self.accept(",") then break
-
-                        continue
-
-                first = false
-                self.write_one()?
-                n += 1
-
-                if !self.accept(",") then break
+                    if !self.accept(",") then break
 
             self.expect(")")?
 
-        if ln then self.emit("CSP WLN") elif n == 0 then return fail(pos, "write takes at least one value")
+        if f.std == F_OUTPUT then self.need_output(pos)?
+
+        if ln
+            if f.std == F_OUTPUT
+                self.emit("CSP WLN")
+            else
+                self.push_file(f)
+                self.emit("CSP FWLN")
+        elif n == 0
+            return fail(pos, "write takes at least one value")
 
         Ok(())
     end std_write
@@ -214,9 +317,33 @@ impl Compiler
 
     // One value written, with its field width and, for a real, its fraction length. The default
     // widths: a char 1, an integer as many as its digits and sign take, a boolean 5, a real 13, a
-    // string its length.
-    write_one(*self) -> Result[unit, CError]
+    // string its length. To a file of T, the Report's `f^ := e; put(f)`.
+    write_one(*self, f: FileRef) -> Result[unit, CError]
         val p = self.pos()
+
+        if !self.is_text(f.ty)
+            val elem = self.ty(f.ty).elem
+
+            self.push_file(f)
+            self.emit("CSP FBUF")
+
+            val e = self.expression()?
+
+            self.coerce(elem, e, p)?
+            self.store_through(Item(MAddr, elem))
+            self.push_file(f)
+            self.emit("CSP FPUT")
+
+            if self.is(":") then return fail(self.pos(), "a value written to a file that is not a textfile has no field width")
+
+            return Ok(())
+
+        // The service: the console's for output named as such, else the file service with the file's
+        // address under the operands.
+        val svc = if f.std == 0 then "CSP F" else "CSP "
+
+        if f.std == 0 then self.push_file(f)
+
         val e = self.expression()?
         val t = e.ty
         val h = self.host(t)
@@ -224,15 +351,15 @@ impl Compiler
         if h == T_CHAR
             self.load(e)
             self.width(1)?
-            self.emit("CSP WRC")
+            self.emit(s"${svc}WRC")
         elif h == T_INT
             self.load(e)
             self.width(1)?
-            self.emit("CSP WRI")
+            self.emit(s"${svc}WRI")
         elif h == T_BOOL
             self.load(e)
             self.width(5)?
-            self.emit("CSP WRB")
+            self.emit(s"${svc}WRB")
         elif t == T_REAL
             self.load(e)
 
@@ -241,19 +368,19 @@ impl Compiler
 
                 if self.is(":")
                     self.width(0)?
-                    self.emit("CSP WRF")
+                    self.emit(s"${svc}WRF")
                 else
-                    self.emit("CSP WRR")
+                    self.emit(s"${svc}WRR")
             else
                 self.push_int(13)
-                self.emit("CSP WRR")
+                self.emit(s"${svc}WRR")
         elif self.is_string(t)
             val n = self.str_len(t)
 
             self.load(e)
             self.push_int(n)
             self.width(n)?
-            self.emit("CSP WRS")
+            self.emit(s"${svc}WRS")
         else
             return fail(p, s"write writes a char, an integer, a boolean, a real or a string, not ${self.type_name(t)}")
 
@@ -470,10 +597,17 @@ impl Compiler
     // A standard function's call, its name read.
     std_func(*self, id: int, pos: usize) -> Result[Item, CError]
         if id == SF_EOF || id == SF_EOLN
-            if self.file_param(F_INPUT, if id == SF_EOF then "eof" else "eoln")? != F_INPUT then return fail(pos, "eof and eoln apply to input")
+            val f = self.file_param(if id == SF_EOF then "eof" else "eoln", true, F_INPUT, pos)?
 
-            self.need_input(pos)?
-            self.emit(if id == SF_EOF then "CSP EOF" else "CSP EOL")
+            if id == SF_EOLN && f.std == F_OUTPUT then return fail(pos, "output cannot be read")
+            if id == SF_EOLN && !self.is_text(f.ty) then return fail(pos, s"eoln applies to a textfile, not ${self.type_name(f.ty)}")
+
+            if f.std == F_INPUT
+                self.emit(if id == SF_EOF then "CSP EOF" else "CSP EOL")
+            else
+                self.push_file(f)
+                self.emit(if id == SF_EOF then "CSP FEOF" else "CSP FEOL")
+
             return Ok(Item(MStack, T_BOOL))
 
         self.expect("(")?

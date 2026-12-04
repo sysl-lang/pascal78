@@ -1,0 +1,21 @@
+; put on a file being inspected traps FILEMODE; the external file log, written before, is
+; completed by the trap.
+.const nm "log"
+.proc main 1 0 16
+    LLA 16
+    LCA nm
+    LDCB 3
+    CSP FEXT
+    LLA 16
+    LDCB 0
+    CSP FRWR
+    LLA 16
+    LDCB 'L'
+    LDCB 1
+    CSP FWRC
+    LLA 8
+    LDCB 2
+    CSP FRST
+    LLA 8
+    CSP FPUT
+    RET 0

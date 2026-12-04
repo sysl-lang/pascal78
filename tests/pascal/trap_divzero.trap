@@ -1,1 +1,1 @@
-p-machine trap: DIVZERO at segment 0 proc 1 pc 0x0017 op 0x23
+p-machine trap: DIVZERO at segment 0 proc 1 pc 0x001D op 0x23

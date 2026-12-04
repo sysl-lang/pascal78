@@ -1,1 +1,1 @@
-p-machine trap: RANGE at segment 0 proc 1 pc 0x0060 op 0x1E
+p-machine trap: RANGE at segment 0 proc 1 pc 0x0066 op 0x1E

@@ -20,12 +20,17 @@ impl Compiler
             val p = self.pos()
             val f = self.ident()?
 
+            for e in self.externals
+                if e.name == f then return fail(p, s"'$f' is listed twice in the program heading")
+
+            if (f == "input" && self.has_input) || (f == "output" && self.has_output) then return fail(p, s"'$f' is listed twice in the program heading")
+
             if f == "input"
                 self.has_input = true
             elif f == "output"
                 self.has_output = true
             else
-                return fail(p, s"'$f' is an external file; files other than input and output are not supported yet")
+                self.externals.push(Sym(f, SVar, ival = int(p)))
 
             if !self.accept(",") then break
 
@@ -36,7 +41,19 @@ impl Compiler
         self.code = self.procs[0].code
         self.active.push(0)
         self.open_scope()
-        self.outbuf = self.alloc(2)
+
+        // The standard files' variables, in the globals: where their symbols find them.
+        for i in 0..<self.syms.len()
+            val s = self.syms[i]
+
+            if s.kind == SVar && ((s.proc == F_INPUT && self.has_input) || (s.proc == F_OUTPUT && self.has_output))
+                val off = self.alloc(self.size(T_TEXT))
+
+                self.syms[i].level = 1
+                self.syms[i].off = off
+
+                if s.proc == F_OUTPUT then self.outbuf = off + 6
+
         self.block(0)?
         self.emit("RET 0")
         self.procs[0].locals = self.max_local - 8
@@ -74,6 +91,8 @@ impl Compiler
 
         for i in first_label..<self.labels.len() do self.labels[i].base = int(self.ctx.len())
 
+        if p == 0 then self.prologue()?
+
         self.compound()?
         self.ctx.truncate(self.ctx.len() - 1)
 
@@ -84,6 +103,38 @@ impl Compiler
 
         Ok(())
     end block
+
+    // The program block's first code (`docs/pcode.md` § 9, Files): `input` and `output` made the
+    // console, and every other program parameter — a file variable the block declares — bound to the
+    // external file of its name.
+    prologue(*self) -> Result[unit, CError]
+        for s in self.syms
+            if s.kind == SVar && (s.proc == F_INPUT || s.proc == F_OUTPUT) && s.level == 1
+                self.emit(s"LGA ${s.off}")
+                self.emit(s"LDCB ${s.proc}")
+                self.emit("CSP FSTD")
+
+        val base = self.scopes[1]
+
+        for e in self.externals
+            var found = -1
+
+            for i in base..<self.syms.len()
+                if self.syms[i].name == e.name then found = int(i)
+
+            if found < 0 then return fail(usize(e.ival), s"program parameter '${e.name}' is not declared; declare it as a file variable of the program block")
+
+            val s = self.syms[usize(found)]
+
+            if s.kind != SVar || self.kind(s.ty) != KFile then return fail(usize(e.ival), s"program parameter '${e.name}' is not a file variable")
+
+            self.emit(s"LGA ${s.off}")
+            self.emit(s"LCA ${self.string_const(e.name)}")
+            self.push_int(int(e.name.bytes.len))
+            self.emit("CSP FEXT")
+
+        Ok(())
+    end prologue
 
     // `label n {, n} ;`
     label_part(*self) -> Result[unit, CError]
@@ -217,10 +268,7 @@ impl Compiler
 
             self.expect(":")?
 
-            val tp = self.pos()
             val t = self.type_denoter()?
-
-            self.no_file(t, tp)?
 
             for i in 0..<names.len()
                 val off = self.alloc(self.size(t))
@@ -233,18 +281,6 @@ impl Compiler
 
         self.resolve_ptrs()
 
-    // Refuses a file type, or a structure holding one, as a variable's.
-    no_file(self, t: int, pos: usize) -> Result[unit, CError]
-        val y = self.ty(t)
-
-        y.kind match
-            KFile -> fail(pos, "file variables other than input and output are not supported yet")
-            KArray -> self.no_file(y.elem, pos)
-            KRecord ->
-                for f in y.fields do self.no_file(f.ty, pos)?
-
-                Ok(())
-            else Ok(())
 
     // ---- types ------------------------------------------------------------------------------
 
@@ -392,9 +428,13 @@ impl Compiler
     file_type(*self, packed: bool) -> Result[int, CError]
         self.expect("of")?
 
+        val p = self.pos()
         val e = self.type_denoter()?
 
-        Ok(self.new_type(Type(KFile, "", elem = e, packed = packed)))
+        if self.has_file(e) then return fail(p, "a file's components cannot be files or hold one")
+
+        // The file variable (`docs/pcode.md` § 9): six bytes of state, then the buffer variable.
+        Ok(self.new_type(Type(KFile, "", elem = e, packed = packed, size = 6 + self.size(e))))
 
     // `record field list end`.
     record_type(*self, packed: bool) -> Result[int, CError]
@@ -601,7 +641,7 @@ impl Compiler
                 t = self.type_name_ref(tp)?
 
                 if mode == PFunc && !self.is_word(t) && t != T_REAL then return fail(tp, "a function's result type is an ordinal, real or pointer type")
-                if mode == PValue then self.no_file(t, tp)?
+                if mode == PValue && self.has_file(t) then return fail(tp, s"a file is never a value parameter: ${self.type_name(t)} is passed as a variable parameter, with 'var'")
 
             val size = mode match
                 PVar -> 2

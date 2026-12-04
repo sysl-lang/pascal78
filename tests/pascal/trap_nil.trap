@@ -1,1 +1,1 @@
-p-machine trap: NIL at segment 0 proc 1 pc 0x001C op 0x1D
+p-machine trap: NIL at segment 0 proc 1 pc 0x0022 op 0x1D

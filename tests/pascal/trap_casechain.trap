@@ -1,1 +1,1 @@
-p-machine trap: CASE at segment 0 proc 1 pc 0x0054 op 0x89
+p-machine trap: CASE at segment 0 proc 1 pc 0x005A op 0x89

@@ -145,15 +145,16 @@ impl Compiler
 
             if s.kind != SVar then return fail(t.pos, s"'${t.text}' is not a variable")
 
-            if s.ty == T_TEXT && s.proc == F_OUTPUT
-                if !self.is("^") then return fail(t.pos, "a file is not a value; 'output^' is its buffer variable")
-
-                self.next()
+            if s.proc == F_OUTPUT
                 self.need_output(t.pos)?
-                return Ok(Item(MVar, T_CHAR, level = 1, off = self.outbuf))
 
-            if s.ty == T_TEXT && s.proc == F_INPUT
-                return fail(t.pos, "'input' and 'input^' can only be read")
+                // `output^` is the buffer of output's file variable.
+                if self.accept("^") then return Ok(Item(MVar, T_CHAR, level = 1, off = self.outbuf))
+
+            if s.proc == F_INPUT
+                self.need_input(t.pos)?
+
+                if self.is("^") then return fail(t.pos, "'input^' can only be read")
 
             if s.indirect
                 self.frame_op("LD", s.level, s.off, s.fix)
@@ -190,9 +191,16 @@ impl Compiler
 
                 it.sym = -1
             elif self.accept("^")
-                if self.kind(it.ty) != KPtr then return fail(p, s"'^' follows a pointer, not ${self.type_name(it.ty)}")
-
                 val target = self.ty(it.ty).elem
+
+                if self.kind(it.ty) == KFile
+                    // The buffer variable, whose address the file service answers.
+                    self.addr(it)
+                    self.emit("CSP FBUF")
+                    it = Item(MAddr, target)
+                    continue
+
+                if self.kind(it.ty) != KPtr then return fail(p, s"'^' follows a pointer or a file, not ${self.type_name(it.ty)}")
 
                 self.load(it)
                 self.emit("CHKN")
@@ -489,7 +497,7 @@ impl Compiler
 
         val f = self.find(t.text, t.pos)?
 
-        if f.field >= 0 then return self.designator()
+        if f.field >= 0 then return self.value_of(self.designator()?, t)
 
         val s = self.syms[usize(f.sym)]
 
@@ -498,16 +506,14 @@ impl Compiler
                 self.next()
                 Ok(Item(MConst, s.ty, ival = s.ival, rval = s.rval, sval = s.sval))
             SVar ->
-                if s.ty == T_TEXT && s.proc == F_INPUT
+                if s.proc == F_INPUT && self.toks[self.at + 1].text == "^"
                     self.next()
-
-                    if !self.accept("^") then return fail(t.pos, "a file is not a value; 'input^' is its buffer variable")
-
+                    self.next()
                     self.need_input(t.pos)?
                     self.emit("CSP PKC")
                     return Ok(Item(MStack, T_CHAR))
 
-                self.designator()
+                self.value_of(self.designator()?, t)
             SFunc ->
                 self.next()
                 self.call_proc(s.proc, t.pos)
@@ -520,6 +526,18 @@ impl Compiler
             SType -> fail(t.pos, s"'${t.text}' is a type, not a value")
             else fail(t.pos, s"'${t.text}' is a procedure and has no value")
     end factor
+
+    // The variable `d`, named at `t`, as a value in an expression: a file, or a structure holding one,
+    // never is one.
+    value_of(self, d: Item, t: Token) -> Result[Item, CError]
+        if self.kind(d.ty) == KFile
+            if d.sym >= 0 then return fail(t.pos, s"a file is not a value; '${t.text}^' is its buffer variable")
+
+            return fail(t.pos, "a file is not a value")
+
+        if self.has_file(d.ty) then return fail(t.pos, s"${self.type_name(d.ty)} holds a file, so it is not a value")
+
+        Ok(d)
 
     // `[ e, e .. e, … ]`, after the `[`.
     set_constructor(*self, p: usize) -> Result[Item, CError]

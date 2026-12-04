@@ -204,7 +204,8 @@ impl Compiler
             for v in self.fors
                 if v == dest.sym then return fail(self.pos(), s"a for statement's control variable '${self.syms[usize(v)].name}' cannot be assigned in its body")
 
-        if dest.ty == T_TEXT then return fail(self.pos(), "a file cannot be assigned")
+        if self.kind(dest.ty) == KFile then return fail(self.pos(), "a file cannot be assigned")
+        if self.has_file(dest.ty) then return fail(self.pos(), s"${self.type_name(dest.ty)} holds a file, so it cannot be assigned")
 
         if self.simple_store(dest)
             val p = self.pos()

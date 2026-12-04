@@ -1,0 +1,11 @@
+; reset of an external file that does not exist traps FILEIO.
+.const nm "none"
+.proc main 1 0 8
+    LLA 8
+    LCA nm
+    LDCB 4
+    CSP FEXT
+    LLA 8
+    LDCB 0
+    CSP FRST
+    RET 0

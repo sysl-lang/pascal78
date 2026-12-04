@@ -1,0 +1,160 @@
+; The file services (docs/pcode.md § 9, Files). The program block's locals hold four textfile
+; variables, 8 bytes each: input at 8, output at 16, the external file data at 24, the external
+; file res at 32. data is read with its look-ahead, as numbers and as lines; res is written in
+; every form; and procedure ints writes and reads back a file of integer of its own, which its
+; return releases.
+.const nin "data"
+.const nout "res"
+.const s "Pascal"
+
+.proc main 1 0 32
+    LLA 8
+    LDCB 1
+    CSP FSTD
+    LLA 16
+    LDCB 2
+    CSP FSTD
+    LLA 24
+    LCA nin
+    LDCB 4
+    CSP FEXT
+    LLA 32
+    LCA nout
+    LDCB 3
+    CSP FEXT
+; data is "7 -12|ab|": two integers written to output through its variable, then eoln
+    LLA 24
+    LDCB 0
+    CSP FRST
+    LLA 16
+    LLA 24
+    CSP FRDI
+    LDCB 3
+    CSP FWRI
+    LLA 16
+    LLA 24
+    CSP FRDI
+    LDCB 4
+    CSP FWRI
+    LLA 16
+    LLA 24
+    CSP FEOL
+    LDCB 5
+    CSP FWRB
+    LLA 16
+    CSP FWLN
+    LLA 24
+    CSP FRLN
+; the second line: f^ looks without taking, get takes, a char read, eoln, readln, eof
+    LLA 24
+    CSP FBUF
+    IND 0
+    LDCB 1
+    CSP WRC
+    LLA 24
+    CSP FBUF
+    IND 0
+    LDCB 1
+    CSP WRC
+    LLA 24
+    CSP FGET
+    LLA 24
+    CSP FRDC
+    LDCB 1
+    CSP WRC
+    LLA 24
+    CSP FEOL
+    LDCB 1
+    CSP WRB
+    LLA 24
+    CSP FRLN
+    LLA 24
+    CSP FEOF
+    LDCB 1
+    CSP WRB
+    CSP WLN
+; res, rewritten: every text write, then a char through res^ and put
+    LLA 32
+    LDCB 0
+    CSP FRWR
+    LLA 32
+    CSP FEOF
+    LDCB 1
+    CSP WRB
+    CSP WLN
+    LLA 32
+    LDCB 'x'
+    LDCB 2
+    CSP FWRC
+    LLA 32
+    LDCI -5
+    LDCB 3
+    CSP FWRI
+    LLA 32
+    LCA s
+    LDCB 6
+    LDCB 8
+    CSP FWRS
+    LLA 32
+    LDCB 0
+    LDCB 6
+    CSP FWRB
+    LLA 32
+    LDCR 1.5
+    LDCB 10
+    CSP FWRR
+    LLA 32
+    LDCR 1.5
+    LDCB 6
+    LDCB 2
+    CSP FWRF
+    LLA 32
+    CSP FWLN
+    LLA 32
+    CSP FBUF
+    LDCB 'z'
+    STO
+    LLA 32
+    CSP FPUT
+    CALL ints
+    RET 0
+
+; A file of integer at 8 (6 + 2 bytes): 300 and -1 written through f^ and put, then read back with
+; reset's look-ahead and get until eof. The return releases it.
+.proc ints 2 0 8
+    LLA 8
+    LDCB 2
+    CSP FRWR
+    LLA 8
+    CSP FBUF
+    LDCI 300
+    STO
+    LLA 8
+    CSP FPUT
+    LLA 8
+    CSP FBUF
+    LDCI -1
+    STO
+    LLA 8
+    CSP FPUT
+    LLA 8
+    LDCB 2
+    CSP FRST
+top:
+    LLA 8
+    CSP FEOF
+    NOT
+    FJP done
+    LLA 8
+    CSP FBUF
+    IND 0
+    LDCB 6
+    CSP WRI
+    LLA 8
+    CSP FGET
+    UJP top
+done:
+    CSP WLN
+    RET 0
+
+.entry main
