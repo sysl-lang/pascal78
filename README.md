@@ -27,7 +27,16 @@ pmachine/p78run tests/pascal/queens.pas
 pmachine/p78run tests/pascal/calc.pas < tests/pascal/calc.in
 ```
 
-or compile it to a code file and run that (`-S` writes the p-code text instead, as `prog.pa`):
+A program's other files are the parameters its heading lists besides `input` and `output`; give
+each a host file as `name=path` (one given none is the file of its own name in the current
+directory). This copies `copytext.src` line by line into `copy.txt`, then echoes the copy and the
+console:
+
+```
+pmachine/p78run tests/pascal/copytext.pas src=tests/pascal/copytext.src dst=copy.txt < tests/pascal/copytext.in
+```
+
+Or compile a program to a code file and run that (`-S` writes the p-code text instead, as `prog.pa`):
 
 ```
 compiler/p78c tests/pascal/hanoi.pas -o hanoi.p78
@@ -42,8 +51,11 @@ integers are 16 bits (`maxint` is 32767), reals are IEEE binary32, a set's eleme
 identifiers and word symbols may be written in either case and every character of a name counts,
 `write` with no field width gives a char 1 column, an integer as many as its digits, a boolean 5, a
 real 13 (`-1.234568E+03`) and a string its length, `page` writes a form feed, and a program lists
-`input` and `output` in its heading when it uses them. Files other than `input` and `output` are
-not supported yet.
+`input` and `output` in its heading when it uses them. Every file the Report defines is there —
+`text` and `file of T` anywhere a variable may be, the buffer variable `f^`, `get`, `put`, `reset`,
+`rewrite`, `eof`, `eoln`, and `read`, `write`, `readln`, `writeln` and `page` on any textfile; a
+line ends with byte 10, a last line without one reads as though it had one, and a file that is not
+a program parameter is a scratch file that vanishes with its variable.
 
 ## The plan
 
@@ -64,9 +76,9 @@ A sysl workspace:
 | --- | --- |
 | `pcode/` | the p-code as data — opcodes, the code file written and read — with the assembler and disassembler; `bin/p78as.sysl` (`p78as in.pa [-o out.p78]`) and `bin/p78dis.sysl` |
 | `compiler/` | the Pascal compiler; `bin/p78c.sysl` (`p78c prog.pas [-o out.p78] [-S]`) |
-| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78`, `prog.pa` to assemble first, or `prog.pas` to compile first) |
-| `tests/pcode/` | the conformance programs: p-code text, with the output each must produce |
-| `tests/pascal/` | Pascal programs, with their input, the output each must produce and the trap it must end with, compiled and run end to end |
+| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78 [name=path …]`, `prog.pa` to assemble first, or `prog.pas` to compile first) |
+| `tests/pcode/` | the conformance programs: p-code text, with the output each must produce, and the files it reads and must leave |
+| `tests/pascal/` | Pascal programs, with their input and files, the output and files each must produce and the trap it must end with, compiled and run end to end |
 | `docs/` | the p-machine's specification |
 
 ```
