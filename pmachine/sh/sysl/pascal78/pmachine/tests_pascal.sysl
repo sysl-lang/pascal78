@@ -45,4 +45,4 @@ pas_every_program_writes_its_output_and_traps_as_written()
         assert_eq(s"$stem:\n${pascal_run(stem)}", s"$stem:\n$want")
         ran += 1
 
-    assert_eq(ran, 39)
+    assert_eq(ran, 40)

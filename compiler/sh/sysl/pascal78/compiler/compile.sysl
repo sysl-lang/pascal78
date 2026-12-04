@@ -2,7 +2,7 @@ module sh.sysl.pascal78.compiler
 
 // The compiler's entry points: Pascal source to p-code text, and to a code file.
 
-import pcode.sh.sysl.pascal78.pcode.{CodeFile, assemble}
+import sh.sysl.pascal78.pcode.{CodeFile, assemble}
 import sh.sysl.parsing.source_of
 
 // The p-code text of the Pascal program `text`; the first compile error instead.

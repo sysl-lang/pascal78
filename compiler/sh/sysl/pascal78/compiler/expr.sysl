@@ -89,7 +89,7 @@ impl Compiler
     // made real and a value checked against a subrange.
     coerce(*self, target: int, e: Item, pos: usize) -> Result[unit, CError]
         val t = e.ty
-        val bad: Result[unit, CError] = fail(pos,s"${self.type_name(t)} is not assignment compatible with ${self.type_name(target)}")
+        val bad: Result[unit, CError] = fail(pos, s"${self.type_name(t)} is not assignment compatible with ${self.type_name(target)}")
 
         if target == T_REAL
             if !self.is_num(t) then return bad
