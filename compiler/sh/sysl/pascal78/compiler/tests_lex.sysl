@@ -3,8 +3,12 @@ module sh.sysl.pascal78.compiler
 
 // The lexical rules.
 
-private kinds(src: string) -> string
-    lex(src) match
+import sysl.buf.Buf
+
+private kinds(src: string) -> string = kinds_of(lex(src))
+
+private kinds_of(r: Result[Buf[Token], CError]) -> string
+    r match
         Ok(ts) ->
             var out = ""
 
@@ -15,6 +19,7 @@ private kinds(src: string) -> string
                     TReal -> "real"
                     TStr -> "str"
                     TSym -> "sym"
+                    TComment -> "comment"
                     TEof -> "eof"
 
                 out = out + s"$k:${t.text} "
@@ -37,6 +42,23 @@ lex_strings_double_their_apostrophe()
 @test
 lex_comments_of_both_forms_are_skipped()
     assert_eq(kinds("a { x } b (* y *) c"), "id:a id:b id:c eof: ")
+
+@test
+lex_comments_are_kept_as_written_when_asked()
+    assert_eq(kinds_of(lex_keeping("a { x } b (* y\n *) c (*$R+*)", true)),
+        "id:a comment:{ x } id:b comment:(* y\n *) id:c comment:(*$R+*) eof: ")
+    assert_eq(kinds_of(lex_keeping("{ open", true)), "error at 0: this comment is not closed")
+
+@test
+lex_each_token_knows_where_it_stops()
+    lex_keeping("Ab := 'it''s' (. { c } 1.5", true) match
+        Ok(ts) ->
+            var got = ""
+
+            for t in ts do got = got + s"${t.pos}-${t.stop} "
+
+            assert_eq(got, "0-2 3-5 6-13 14-16 17-22 23-26 26-26 ")
+        Err(e) -> panic(e.msg)
 
 @test
 lex_alternative_symbols()

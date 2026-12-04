@@ -21,16 +21,20 @@ enum TK
     TStr
     // A word symbol (lowered) or a special symbol.
     TSym
+    // A comment as written, kept only when `lex_keeping` is asked to.
+    TComment
     // The end of the text.
     TEof
 
-// One token and where it starts.
+// One token, where it starts, and one past where it stops. A token made by the quiet syntax's filter
+// rather than read from the text has `stop == pos`.
 struct Token
     kind: TK
     text: string
     ival: int = 0
     rval: f32 = 0.0
     pos: usize = 0
+    stop: usize = 0
 
 // A compile error: where (a byte offset in the source) and what, in the Report's terms.
 struct CError derives Eq
@@ -52,7 +56,10 @@ private is_word(w: string) -> bool
 private lower(c: u8) -> u8 = if c >= u8('A') && c <= u8('Z') then c + 32 else c
 
 // The tokens of `text`, ending with one `TEof`.
-lex(text: string) -> Result[Buf[Token], CError]
+lex(text: string) -> Result[Buf[Token], CError] = lex_keeping(text, false)
+
+// The tokens of `text`, ending with one `TEof`; with `comments`, each comment too, as a `TComment`.
+lex_keeping(text: string, comments: bool) -> Result[Buf[Token], CError]
     var s = scanner_of(text)
     var out: Buf[Token] = buf()
     val b = text.bytes
@@ -61,24 +68,26 @@ lex(text: string) -> Result[Buf[Token], CError]
         s.skip_space()
 
         val at = s.offset
-
-        s.skip_block_comment("{".bytes, "}".bytes, false) match
-            Ok(true) -> continue
-            Ok(false) -> ()
+        val skipped = s.skip_block_comment("{".bytes, "}".bytes, false) match
+            Ok(true) -> true
+            Ok(false) ->
+                s.skip_block_comment("(*".bytes, "*)".bytes, false) match
+                    Ok(k) -> k
+                    Err(_) -> return Err(CError(at, "this comment is not closed"))
             Err(_) -> return Err(CError(at, "this comment is not closed"))
 
-        s.skip_block_comment("(*".bytes, "*)".bytes, false) match
-            Ok(true) -> continue
-            Ok(false) -> ()
-            Err(_) -> return Err(CError(at, "this comment is not closed"))
+        if skipped
+            if comments then out.push(Token(TComment, from_utf8_lossy(b[at..<s.offset]), pos = at, stop = s.offset))
+
+            continue
 
         val c = s.peek() match
             Some(c) -> c
             None ->
-                out.push(Token(TEof, "", pos = at))
+                out.push(Token(TEof, "", pos = at, stop = at))
                 return Ok(out)
 
-        if is_alpha(c)
+        var t = if is_alpha(c)
             s.accept_while(is_alnum)
 
             var w: Buf[u8] = buf()
@@ -87,14 +96,17 @@ lex(text: string) -> Result[Buf[Token], CError]
 
             val word = from_utf8_lossy(w.view())
 
-            out.push(Token(if is_word(word) then TSym else TIdent, word, pos = at))
+            Token(if is_word(word) then TSym else TIdent, word, pos = at)
         elif is_digit(c)
-            out.push(number(&s, b, at)?)
+            number(&s, b, at)?
         elif c == u8('\'')
-            out.push(quoted(&s, b, at)?)
+            quoted(&s, b, at)?
         else
-            out.push(Token(TSym, symbol(&s, at)?, pos = at))
-end lex
+            Token(TSym, symbol(&s, at)?, pos = at)
+
+        t.stop = s.offset
+        out.push(t)
+end lex_keeping
 
 // An unsigned number starting at `at`.
 private number(s: *Scanner, b: []const u8, at: usize) -> Result[Token, CError]

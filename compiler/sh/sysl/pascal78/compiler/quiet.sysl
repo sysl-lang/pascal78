@@ -1,0 +1,961 @@
+module sh.sysl.pascal78.compiler
+
+// Quiet syntax (`docs/quiet.md`): Pascal written by indentation. An indented block after a word that
+// opens one stands for its `begin ... end` (for `case` and `record`, for what comes before their
+// `end`), a newline ends a statement, a program's statements need no `begin ... end.`, and `elif` is
+// `else if`. It is a filter over the tokens: the tokens of a `.qp` text become those of the standard
+// program it stands for, which the parser reads as it reads any other. Each token the filter adds
+// sits where the text before it ends, so an error the parser finds points into the quiet text.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// Whether `name` names a program in quiet syntax.
+is_quiet(name: string) -> bool = name.ends_with(".qp")
+
+// The tokens the parser reads for the quiet-syntax program `text`.
+quiet_tokens(text: string) -> Result[Buf[Token], CError]
+    val q = quiet_of(text, lex(text)?)?
+
+    Ok(q.out)
+
+// The standard Pascal program the quiet-syntax program `text` stands for, its comments kept: a
+// statement or declaration to a line, each line indented by its block.
+quiet_standard(text: string) -> Result[string, CError]
+    val q = quiet_of(text, lex_keeping(text, true)?)?
+
+    Ok(q.standard_text())
+
+private quiet_of(text: string, toks: Buf[Token]) -> Result[Quiet, CError]
+    var q = Quiet(text, toks)
+
+    q.split()?
+    q.nest()?
+    q.program()?
+    Ok(q)
+
+// The binary operators and the other symbols after which a line goes on to the next.
+private val TRAILERS: [18]string = ["+", "-", "*", "/", "div", "mod", "and", "or", "=", "<>", "<", "<=", ">", ">=",
+    "in", ",", ":=", ".."]
+
+// The binary operators before which a line goes on from the one above (`+` and `-` apart: they may be
+// signs).
+private val LEADERS: [13]string = ["*", "/", "div", "mod", "and", "or", "=", "<>", "<", "<=", ">", ">=", "in"]
+
+// The words that may open an indented block of declarations or statements.
+private val OPENERS: [11]string = ["then", "else", "do", "of", "repeat", "begin", "record", "label", "const", "type",
+    "var"]
+
+// The words of structured statements: one between the start of a line and the word that opens its
+// block means that block's statement does not start the line.
+private val STRUCTURED: [12]string = ["if", "while", "for", "with", "case", "repeat", "then", "do", "else", "of",
+    "begin", "until"]
+
+// The words that start a declaration.
+private val DECLARATIONS: [6]string = ["label", "const", "type", "var", "procedure", "function"]
+
+// After these, within a heading's parameter list, a newline is not between two parameter groups.
+private val PARAM_GOES_ON: [7]string = ["(", ";", ",", ":", "var", "procedure", "function"]
+
+// Before these, likewise.
+private val PARAM_CLOSERS: [4]string = [")", ";", ",", ":"]
+
+private sym_is(t: Token, s: string) -> bool = t.kind == TSym && t.text == s
+
+private sym_in(t: Token, list: []const string) -> bool
+    if t.kind != TSym then return false
+
+    for s in list
+        if s == t.text then return true
+
+    false
+
+// What the last word of a statement line opens.
+private enum Opener
+    ONone
+    OThen
+    OElse
+    ODo
+    OOf
+    ORepeat
+    OBegin
+    // A case label list's `:`.
+    OLabel
+
+// A logical line: a physical line and the lines that continue it.
+private struct QLine
+    // Its first token, counting the comments on lines of their own above it.
+    start: usize
+    // Its first token that is not a comment.
+    head: usize
+    // One past its last token.
+    stop: usize
+    // The width of the first physical line's indentation.
+    indent: int
+    // The line after the last of those indented under it.
+    under: usize = 0
+
+private struct Quiet
+    text: string
+    toks: Buf[Token]
+    lines: Buf[QLine] = buf()
+    // For each token, whether a `;` goes before it: it starts a parameter group on a new line.
+    semi: Buf[bool] = buf()
+    // The first of the comments after the last line.
+    tail: usize = 0
+    // What the indentation is made of so far: 0 nothing yet, 1 spaces, 2 tabs.
+    ws: int = 0
+
+    // The standard program's tokens, and for each the depth of the line it starts, -1 where it goes
+    // on with one.
+    out: Buf[Token] = buf()
+    lay: Buf[int] = buf()
+    // The depth of the line the next token starts, -1 for none.
+    pend: int = -1
+    // Where the last token written from the text ends.
+    last_stop: usize = 0
+    // The comments at the end of the line being written, held until it ends.
+    held: Buf[usize] = buf()
+end Quiet
+
+impl Quiet
+    // ---- lines ------------------------------------------------------------------------------
+
+    // Groups the tokens into logical lines.
+    split(*self) -> Result[unit, CError]
+        val b = self.text.bytes
+        val n = self.toks.len() - 1
+        var lno: Buf[int] = buf()
+        var lend: Buf[int] = buf()
+        var at: usize = 0
+        var line = 0
+
+        for t in self.toks
+            while at < t.pos
+                if b[at] == u8('\n') then line += 1
+
+                at += 1
+
+            lno.push(line)
+
+            while at < t.stop
+                if b[at] == u8('\n') then line += 1
+
+                at += 1
+
+            lend.push(line)
+            self.semi.push(false)
+
+        var open = false
+        var cur = QLine(0, 0, 0, 0)
+        // The first comment on a line of its own since the last token that is not one; -1 for none.
+        var waiting = -1
+        var prev: usize = 0
+        var depth = 0
+
+        for i in 0..<n
+            val t = self.toks[i]
+
+            if t.kind == TComment
+                if waiting < 0 && !(open && lno[i] == lend[i - 1]) then waiting = int(i)
+
+                continue
+
+            val same = open && lno[i] == lend[prev]
+
+            if same || open && self.continues(prev, i, depth, cur)
+                if !same && depth > 0 && self.is_heading(cur.head) && !sym_in(self.toks[prev], PARAM_GOES_ON) &&
+                        !sym_in(t, PARAM_CLOSERS)
+                    self.semi[i] = true
+            else
+                val start = if waiting >= 0 then usize(waiting) else i
+
+                if open
+                    cur.stop = start
+                    self.lines.push(cur)
+
+                cur = QLine(start, i, 0, self.indent_of(i)?)
+                open = true
+                depth = 0
+
+            waiting = -1
+            prev = i
+
+            if sym_is(t, "(") || sym_is(t, "[") then depth += 1
+            elif (sym_is(t, ")") || sym_is(t, "]")) && depth > 0 then depth -= 1
+
+        self.tail = if waiting >= 0 then usize(waiting) else n
+
+        if open
+            cur.stop = self.tail
+            self.lines.push(cur)
+
+        Ok(())
+    end split
+
+    // Whether token `i`, the first on its physical line, goes on with the logical line `cur`, whose
+    // last token so far is `prev`: inside brackets, after a binary operator, `,` or `:=`, or before a
+    // binary operator; before a sign only where indented deeper than `cur` and not after a word that
+    // opens a block.
+    continues(self, prev: usize, i: usize, depth: int, cur: QLine) -> bool
+        if depth > 0 then return true
+
+        val p = self.toks[prev]
+        val t = self.toks[i]
+
+        if sym_in(p, TRAILERS) || sym_in(t, LEADERS) then return true
+
+        if (sym_is(t, "+") || sym_is(t, "-")) && !sym_in(p, OPENERS) && !sym_is(p, ":")
+            return self.width(i) > cur.indent
+
+        false
+
+    // Whether token `i` starts a procedure or function heading.
+    is_heading(self, i: usize) -> bool = sym_is(self.toks[i], "procedure") || sym_is(self.toks[i], "function")
+
+    // The offset at which token `i`'s physical line starts.
+    line_start(self, i: usize) -> usize
+        val b = self.text.bytes
+        var s = self.toks[i].pos
+
+        while s > 0 && b[s - 1] != u8('\n') do s -= 1
+
+        s
+
+    // The width of the indentation of token `i`'s physical line.
+    width(self, i: usize) -> int
+        val b = self.text.bytes
+        var k = self.line_start(i)
+        var w = 0
+
+        while k < b.len && (b[k] == u8(' ') || b[k] == u8('\t'))
+            k += 1
+            w += 1
+
+        w
+
+    // The indentation of the line starting with token `i`, which is all spaces or all tabs, and made of
+    // what every line before it is made of.
+    indent_of(*self, i: usize) -> Result[int, CError]
+        val b = self.text.bytes
+        val s = self.line_start(i)
+        val w = self.width(i)
+        var spaces = false
+        var tabs = false
+
+        for k in s..<s + usize(w)
+            if b[k] == u8('\t') then tabs = true else spaces = true
+
+        if spaces && tabs then return fail(s, "this line's indentation mixes tabs and spaces")
+
+        if tabs
+            if self.ws == 1 then return fail(s, "this line is indented with tabs and an earlier one with spaces")
+
+            self.ws = 2
+        elif spaces
+            if self.ws == 2 then return fail(s, "this line is indented with spaces and an earlier one with tabs")
+
+            self.ws = 1
+
+        Ok(w)
+
+    // Finds, for each line, the lines indented under it.
+    nest(*self) -> Result[unit, CError]
+        var stack: Buf[usize] = buf()
+
+        for j in 0..<self.lines.len()
+            val ind = self.lines[j].indent
+            var popped = false
+
+            while stack.len() > 0 && self.lines[stack[stack.len() - 1]].indent > ind
+                self.lines[stack[stack.len() - 1]].under = j
+                stack.truncate(stack.len() - 1)
+                popped = true
+
+            if stack.len() > 0 && self.lines[stack[stack.len() - 1]].indent == ind
+                self.lines[stack[stack.len() - 1]].under = j
+                stack.truncate(stack.len() - 1)
+            elif popped
+                return fail(self.toks[self.lines[j].head].pos, "this line's indentation matches no line above it")
+            elif stack.len() == 0 && ind > 0
+                return fail(self.toks[self.lines[j].head].pos, "unexpected indent")
+
+            stack.push(j)
+
+        for k in stack do self.lines[k].under = self.lines.len()
+
+        Ok(())
+    end nest
+
+    // ---- reading lines ----------------------------------------------------------------------
+
+    has_kids(self, j: usize) -> bool = self.lines[j].under > j + 1
+
+    head_tok(self, j: usize) -> Token = self.toks[self.lines[j].head]
+
+    starts(self, j: usize, s: string) -> bool = sym_is(self.head_tok(j), s)
+
+    is_else(self, j: usize) -> bool
+        val h = self.head_tok(j)
+
+        sym_is(h, "else") || h.kind == TIdent && h.text == "elif"
+
+    is_decl(self, j: usize) -> bool = sym_in(self.head_tok(j), DECLARATIONS)
+
+    // The first token after `i` that is not a comment, or `e` where there is none before it.
+    next_code(self, i: usize, e: usize) -> usize
+        var j = i + 1
+
+        while j < e && self.toks[j].kind == TComment do j += 1
+
+        j
+
+    // The last token before `e` that is not a comment.
+    prev_code(self, e: usize) -> usize
+        var j = e - 1
+
+        while self.toks[j].kind == TComment do j -= 1
+
+        j
+
+    // One past the last token of line `l` that is written: its last that is not a comment, but for a
+    // `;` ending the line, which the filter supplies itself.
+    body_end(self, l: QLine) -> usize
+        val c = self.prev_code(l.stop)
+
+        if sym_is(self.toks[c], ";") then c else c + 1
+
+    // Whether the written tokens `a..<e` end with the symbol `s`.
+    ends(self, a: usize, e: usize, s: string) -> bool = e > a && sym_is(self.toks[self.prev_code(e)], s)
+
+    ends_line(self, j: usize, s: string) -> bool
+        val l = self.lines[j]
+
+        self.ends(l.head, self.body_end(l), s)
+
+    unexpected[T](self, j: usize) -> Result[T, CError] = fail(self.head_tok(j + 1).pos, "unexpected indent")
+
+    // ---- writing ----------------------------------------------------------------------------
+
+    // The next token starts a line at depth `d`.
+    nl(*self, d: int) = self.pend = d
+
+    // Writes the comments held for the line being written, on it.
+    release(*self)
+        for i in self.held
+            self.out.push(self.toks[i])
+            self.lay.push(-1)
+
+        self.held.truncate(0)
+
+    put(*self, t: Token)
+        if self.pend >= 0 then self.release()
+
+        self.out.push(t)
+        self.lay.push(self.pend)
+        self.pend = -1
+
+        if t.kind != TComment then self.last_stop = t.stop
+
+    // Writes a symbol the filter adds, where the text before it ends.
+    syn(*self, s: string) = self.put(Token(TSym, s, pos = self.last_stop, stop = self.last_stop))
+
+    // Writes a symbol the filter puts in place of the token at `pos`.
+    syn_at(*self, s: string, pos: usize) = self.put(Token(TSym, s, pos = pos, stop = pos))
+
+    // Writes line `l`'s comments on lines of their own above it, each on a line at depth `d`, and
+    // starts the line itself at depth `d`.
+    leading(*self, l: QLine, d: int)
+        for i in l.start..<l.head
+            self.nl(d)
+            self.put(self.toks[i])
+
+        self.nl(d)
+
+    // Writes tokens `a..<e` of a line at depth `d`, a `;` before each that starts a parameter group on
+    // a line of its own, and a line break after each `;` between two declarations or statements.
+    code(*self, a: usize, e: usize, d: int) -> Result[unit, CError]
+        var depth = 0
+        var nest = 0
+
+        for i in a..<e
+            val t = self.toks[i]
+
+            if t.kind == TIdent && t.text == "elif" then return fail(t.pos, "'elif' is a word symbol in quiet syntax")
+
+            if self.semi[i] then self.syn(";")
+
+            self.put(t)
+
+            if sym_is(t, "(") || sym_is(t, "[") then depth += 1
+            elif sym_is(t, ")") || sym_is(t, "]") then depth -= 1
+            elif sym_is(t, "begin") || sym_is(t, "case") || sym_is(t, "record") then nest += 1
+            elif sym_is(t, "end") then nest -= 1
+            elif sym_is(t, ";") && depth == 0 && nest <= 0 && self.next_code(i, e) < e then self.nl(d)
+
+        Ok(())
+
+    // Holds line `l`'s comments from `e` on, to be written when the line ends.
+    trail(*self, l: QLine, e: usize)
+        for i in e..<l.stop
+            if self.toks[i].kind == TComment then self.held.push(i)
+
+    // Writes line `j` whole at depth `d`; a line ending in `;` ends at the one before it.
+    plain(*self, j: usize, d: int) -> Result[unit, CError]
+        val l = self.lines[j]
+        val e = self.body_end(l)
+
+        self.leading(l, d)
+        self.code(l.head, e, d)?
+        self.trail(l, e)
+        Ok(())
+
+    // ---- the program and its blocks -----------------------------------------------------------
+
+    // The program: its heading, then its block at depth 0 ended by `.`.
+    program(*self) -> Result[unit, CError]
+        val n = self.lines.len()
+        var k: usize = 0
+
+        if n > 0 && self.starts(0, "program")
+            if self.has_kids(0) then return self.unexpected(0)
+
+            self.plain(0, 0)?
+            self.syn(";")
+            k = self.lines[0].under
+
+        self.block(k, n, 0, true)?
+        self.syn(".")
+
+        for i in self.tail..<self.toks.len() - 1
+            self.nl(0)
+            self.put(self.toks[i])
+
+        self.release()
+        self.out.push(self.toks[self.toks.len() - 1])
+        self.lay.push(-1)
+        Ok(())
+
+    // The block made of the sibling lines `k0..<kend`: its declarations, then its statements as a
+    // compound statement. `d` is the depth of the heading it belongs to; the program's (`top`) has its
+    // declarations at that depth too.
+    block(*self, k0: usize, kend: usize, d: int, top: bool) -> Result[unit, CError]
+        var k = k0
+
+        while k < kend && self.is_decl(k)
+            self.decl(k, if top then d else d + 1)?
+            k = self.lines[k].under
+
+        if !top && k < kend && self.whole_compound(k, kend)
+            self.unit(k, kend, d, false)?
+            return Ok(())
+
+        self.nl(d)
+        self.syn("begin")
+        self.stmts(k, kend, d + 1)?
+        self.nl(d)
+        self.syn("end")
+        Ok(())
+
+    // Whether the statements `k..<kend` are one compound statement written with its own `begin` and
+    // `end`, which is then a routine's statement part as it stands.
+    whole_compound(self, k: usize, kend: usize) -> bool
+        if !self.starts(k, "begin") then return false
+
+        val l = self.lines[k]
+        val e = self.body_end(l)
+
+        if self.prev_code(e) == l.head
+            val m = l.under
+
+            return m < kend && self.starts(m, "end") && self.lines[m].under == kend
+
+        if l.under != kend then return false
+
+        var nest = 0
+
+        for i in l.head..<e
+            val t = self.toks[i]
+
+            if sym_is(t, "begin") || sym_is(t, "case") then nest += 1
+            elif sym_is(t, "end")
+                nest -= 1
+
+                if nest == 0 then return i == self.prev_code(e)
+
+        false
+
+    // A declaration at depth `d`, ending with its `;`.
+    decl(*self, k: usize, d: int) -> Result[unit, CError]
+        val l = self.lines[k]
+        val h = self.toks[l.head]
+
+        if self.is_heading(l.head) then return self.routine(k, d)
+
+        val e = self.body_end(l)
+
+        self.leading(l, d)
+
+        if self.next_code(l.head, e) < e
+            self.item_rest(k, l.head, e, d)?
+            self.syn(";")
+            return Ok(())
+
+        self.code(l.head, e, d)?
+        self.trail(l, e)
+
+        if !self.has_kids(k) then return fail(h.pos, s"'${h.text}' has neither a declaration after it nor an indented block of them")
+
+        var c = k + 1
+
+        while c < l.under
+            self.leading(self.lines[c], d + 1)
+            self.item_rest(c, self.lines[c].head, self.body_end(self.lines[c]), d + 1)?
+            self.syn(";")
+            c = self.lines[c].under
+
+        Ok(())
+    end decl
+
+    // The rest of a declaration on line `k`, tokens `a..<e`, at depth `d`: a record type's fields are
+    // the lines indented under it.
+    item_rest(*self, k: usize, a: usize, e: usize, d: int) -> Result[unit, CError]
+        val l = self.lines[k]
+
+        self.code(a, e, d)?
+        self.trail(l, e)
+
+        if self.ends(a, e, "record")
+            if !self.has_kids(k)
+                return fail(self.toks[self.prev_code(e)].pos, "this record has no fields indented under it; an empty one is 'record end'")
+
+            self.fields(k + 1, l.under, d + 1)?
+            self.nl(d)
+            self.syn("end")
+        elif self.has_kids(k)
+            return self.unexpected(k)
+
+        Ok(())
+
+    // A procedure or function declaration at depth `d`: its heading, then `forward` or the block
+    // indented under it.
+    routine(*self, k: usize, d: int) -> Result[unit, CError]
+        val l = self.lines[k]
+        val e = self.body_end(l)
+        val last = self.toks[self.prev_code(e)]
+
+        self.leading(l, d)
+
+        if last.kind == TIdent && last.text == "forward"
+            val f = self.prev_code(e)
+
+            self.code(l.head, f, d)?
+
+            if !sym_is(self.toks[self.prev_code(f)], ";") then self.syn(";")
+
+            self.code(f, e, d)?
+            self.syn(";")
+            self.trail(l, e)
+
+            if self.has_kids(k) then return self.unexpected(k)
+
+            return Ok(())
+
+        if !self.has_kids(k)
+            val name = self.toks[self.next_code(l.head, e)]
+
+            return fail(self.toks[l.head].pos, s"the heading of '${name.text}' has neither a block indented under it nor 'forward'")
+
+        self.code(l.head, e, d)?
+        self.syn(";")
+        self.trail(l, e)
+        self.block(k + 1, l.under, d, false)?
+        self.syn(";")
+        Ok(())
+    end routine
+
+    // A record's field list: the sibling lines `k0..<kend` at depth `d`, a variant part last.
+    fields(*self, k0: usize, kend: usize, d: int) -> Result[unit, CError]
+        var c = k0
+
+        while c < kend
+            if c > k0 then self.syn(";")
+
+            val l = self.lines[c]
+
+            if self.starts(c, "case")
+                if l.under < kend then return fail(self.head_tok(l.under).pos, "the variant part ends the field list")
+
+                self.variants(c, d)?
+            else
+                self.leading(l, d)
+                self.item_rest(c, l.head, self.body_end(l), d)?
+
+            c = l.under
+
+        Ok(())
+
+    // A variant part on line `c` at depth `d`: each variant indented under it, its fields indented
+    // under its label list or between parentheses on its line.
+    variants(*self, c: usize, d: int) -> Result[unit, CError]
+        val l = self.lines[c]
+        val e = self.body_end(l)
+
+        self.plain(c, d)?
+
+        if !self.has_kids(c)
+            if self.ends(l.head, e, "of") then return fail(self.toks[self.prev_code(e)].pos, "'of' has no variants indented under it")
+
+            return Ok(())
+
+        if !self.ends(l.head, e, "of") then return self.unexpected(c)
+
+        var v = c + 1
+
+        while v < l.under
+            if v > c + 1 then self.syn(";")
+
+            val vl = self.lines[v]
+
+            self.plain(v, d + 1)?
+
+            if self.ends_line(v, ":")
+                self.syn("(")
+
+                if self.has_kids(v)
+                    self.fields(v + 1, vl.under, d + 2)?
+                    self.nl(d + 1)
+
+                self.syn(")")
+            elif self.has_kids(v)
+                return self.unexpected(v)
+
+            v = vl.under
+
+        Ok(())
+    end variants
+
+    // ---- statements -------------------------------------------------------------------------
+
+    // The statements `k0..<kend` at depth `d`, a `;` between each two.
+    stmts(*self, k0: usize, kend: usize, d: int) -> Result[unit, CError]
+        var k = k0
+
+        while k < kend
+            if k > k0 then self.syn(";")
+
+            k = self.unit(k, kend, d, false)?
+
+        Ok(())
+
+    // The case arms `k0..<kend` at depth `d`, a `;` between each two.
+    arms(*self, k0: usize, kend: usize, d: int) -> Result[unit, CError]
+        var k = k0
+
+        while k < kend
+            if k > k0 then self.syn(";")
+
+            k = self.unit(k, kend, d, true)?
+
+        Ok(())
+
+    // The statement (`arm`: the case arm) starting on line `k` at depth `d`, with the lines at its
+    // indent that belong to it: the `end` of a `begin`, the `until` of a `repeat`, and the `else` and
+    // `elif` lines of an `if` that starts the line. The line after them.
+    unit(*self, k: usize, kend: usize, d: int, arm: bool) -> Result[usize, CError]
+        val l = self.lines[k]
+        val h = self.toks[l.head]
+
+        if !arm && self.is_decl(k) then return fail(h.pos, "a block's declarations come before its statements")
+
+        if self.is_else(k) then return fail(h.pos, s"this '${h.text}' has no 'if' starting a line at its indent to pair with")
+
+        if sym_is(h, "until") then return fail(h.pos, "this 'until' has no 'repeat' at its indent to close")
+
+        if sym_is(h, "end") then return fail(h.pos, "this 'end' has no 'begin' at its indent to close")
+
+        val e = self.body_end(l)
+        val s = self.stmt_start(l, arm)
+        val pairs = !arm && s < e && sym_is(self.toks[s], "if")
+        var next = self.after(k, kend)
+
+        self.line(k, d, arm, pairs && next < kend && self.is_else(next))?
+        next = self.closer(k, kend, d)?
+
+        if pairs
+            while next < kend && self.is_else(next)
+                val m = next
+                val chains = self.chains(m)
+                val after = self.after(m, kend)
+
+                self.line(m, d, false, chains && after < kend && self.is_else(after))?
+                next = self.closer(m, kend, d)?
+
+                if !chains then break
+
+        Ok(next)
+    end unit
+
+    // The line after line `k` and, where it ends in `begin`, the `end` line closing it.
+    after(self, k: usize, kend: usize) -> usize
+        val n = self.lines[k].under
+
+        if self.ends_line(k, "begin") && n < kend && self.starts(n, "end") then self.lines[n].under else n
+
+    // Whether the `else` line `m` goes on to pair further: an `elif`, or an `else if`.
+    chains(self, m: usize) -> bool
+        val l = self.lines[m]
+
+        if !sym_is(self.toks[l.head], "else") then return true
+
+        val n = self.next_code(l.head, self.body_end(l))
+
+        n < self.body_end(l) && sym_is(self.toks[n], "if")
+
+    // Where the statement on line `l` starts: after its label, or a case arm's label list (`arm`).
+    stmt_start(self, l: QLine, arm: bool) -> usize
+        val e = self.body_end(l)
+
+        if arm
+            var depth = 0
+
+            for i in l.head..<e
+                val t = self.toks[i]
+
+                if sym_is(t, "(") || sym_is(t, "[") then depth += 1
+                elif sym_is(t, ")") || sym_is(t, "]") then depth -= 1
+                elif depth == 0 && sym_is(t, ":") then return self.next_code(i, e)
+
+            return l.head
+
+        val c = self.next_code(l.head, e)
+
+        if self.toks[l.head].kind == TInt && c < e && sym_is(self.toks[c], ":") then return self.next_code(c, e)
+
+        l.head
+
+    // What the word ending a statement line opens: the statement it opens a block for must start the
+    // line (`s`, after its label), `else if` counting as starting it. `last` is that word.
+    opener(self, s: usize, last: usize, e: usize, arm: bool) -> Result[Opener, CError]
+        val t = self.toks[last]
+
+        if s >= e then return Ok(if arm then OLabel else ONone)
+
+        if t.kind != TSym then return Ok(ONone)
+
+        val want = t.text match
+            "then" -> OThen
+            "else" -> OElse
+            "do" -> ODo
+            "of" -> OOf
+            "repeat" -> ORepeat
+            "begin" -> OBegin
+            else ONone
+
+        if want == ONone || want == OBegin then return Ok(want)
+
+        var o = s
+
+        if want == OThen && sym_is(self.toks[o], "else") then o = self.next_code(o, e)
+
+        val w = self.toks[o]
+        var ok = want match
+            OThen -> sym_is(w, "if") || w.kind == TIdent && w.text == "elif"
+            ODo -> sym_is(w, "while") || sym_is(w, "for") || sym_is(w, "with")
+            OOf -> sym_is(w, "case")
+            else o == last
+
+        if ok
+            for i in o + 1..<last
+                if sym_in(self.toks[i], STRUCTURED) then ok = false
+
+        if !ok then return fail(t.pos, s"the statement this '${t.text}' opens a block for must start its line")
+
+        Ok(want)
+    end opener
+
+    // The `then` of the `if` starting at `s` (after an `else`), or `e`.
+    then_of(self, s: usize, e: usize) -> usize
+        for i in s..<e
+            if sym_is(self.toks[i], "then") then return i
+
+        e
+
+    // Whether tokens `a..<e` hold an `if`.
+    has_if(self, a: usize, e: usize) -> bool
+        for i in a..<e
+            if sym_is(self.toks[i], "if") then return true
+
+        false
+
+    // Statement line `k` at depth `d`, with the block indented under it. `paired`: an `else` line
+    // pairs with its `if`, so a statement after `then` on the line that holds an `if` of its own is
+    // bracketed, keeping that `if` from taking the `else`.
+    line(*self, k: usize, d: int, arm: bool, paired: bool) -> Result[unit, CError]
+        val l = self.lines[k]
+        val e = self.body_end(l)
+        val kids = self.has_kids(k)
+
+        self.leading(l, d)
+
+        if e == l.head
+            self.trail(l, e)
+
+            if kids then return self.unexpected(k)
+
+            return Ok(())
+
+        val s = if self.is_else(k) then l.head else self.stmt_start(l, arm)
+        val last = self.prev_code(e)
+        val op = self.opener(s, last, e, arm)?
+
+        if op == ONone && kids then return self.unexpected(k)
+
+        // `do ;` on a line of its own is the empty statement it is in the Report.
+        val empty = e <= self.prev_code(l.stop) && op != OOf
+
+        if !kids && !empty && (op == OThen || op == OElse || op == ODo || op == OOf)
+            return fail(self.toks[last].pos, s"an indented block or a statement is expected after '${self.toks[last].text}'")
+
+        var a = l.head
+        val h = self.toks[l.head]
+
+        if h.kind == TIdent && h.text == "elif"
+            self.syn_at("else", h.pos)
+            self.syn_at("if", h.pos)
+            a += 1
+
+        if paired && op != OThen
+            val th = self.then_of(s, e)
+
+            if th < e && self.has_if(th + 1, e)
+                self.code(a, th + 1, d)?
+                self.syn("begin")
+                self.code(th + 1, e, d)?
+                self.syn("end")
+                a = e
+
+        self.code(a, e, d)?
+        self.trail(l, e)
+
+        if !kids then return Ok(())
+
+        if op == OOf
+            self.arms(k + 1, l.under, d + 1)?
+            self.nl(d)
+            self.syn("end")
+        elif op == ORepeat || op == OBegin
+            self.stmts(k + 1, l.under, d + 1)?
+        else
+            self.syn("begin")
+            self.stmts(k + 1, l.under, d + 1)?
+            self.nl(d)
+            self.syn("end")
+
+        Ok(())
+    end line
+
+    // The `end` closing a `begin` that ends line `k`, or the `until` closing a `repeat`, each on the
+    // next line at `k`'s indent, written at depth `d`. The line after them.
+    closer(*self, k: usize, kend: usize, d: int) -> Result[usize, CError]
+        val next = self.lines[k].under
+        val l = self.lines[k]
+        val e = self.body_end(l)
+
+        if e == l.head then return Ok(next)
+
+        val last = self.toks[self.prev_code(e)]
+
+        if sym_is(last, "begin")
+            if next >= kend || !self.starts(next, "end") then return fail(last.pos, "this 'begin' has no 'end' at its indent")
+
+            val m = self.lines[next]
+            val me = self.body_end(m)
+            val more = self.next_code(m.head, me)
+
+            if more < me then return fail(self.toks[more].pos, "the 'end' of a 'begin' ending a line is alone on its line")
+
+            if self.has_kids(next) then return self.unexpected(next)
+
+            self.plain(next, d)?
+            return Ok(m.under)
+
+        if sym_is(last, "repeat")
+            if next >= kend || !self.starts(next, "until") then return fail(last.pos, "this 'repeat' has no 'until' at its indent")
+
+            if self.has_kids(next) then return self.unexpected(next)
+
+            self.plain(next, d)?
+            return Ok(self.lines[next].under)
+
+        Ok(next)
+    end closer
+
+    // ---- standard text ----------------------------------------------------------------------
+
+    // The tokens written as standard Pascal text: the text's own spelling of each token read from it.
+    standard_text(self) -> string
+        var b = str_builder()
+        var heading = false
+        // For each open bracket, whether it holds a call's parameters.
+        var calls: Buf[bool] = buf()
+        var prev = Token(TEof, "")
+        var before = Token(TEof, "")
+        var prev_starts = true
+
+        for i in 0..<self.out.len()
+            val t = self.out[i]
+
+            if t.kind == TEof then break
+
+            val d = self.lay[i]
+
+            if d >= 0
+                if i > 0 then b.push("\n")
+
+                for _ in 0..<d do b.push("  ")
+
+                heading = sym_is(t, "procedure") || sym_is(t, "function")
+            elif i > 0
+                val in_call = !heading && calls.len() > 0 && calls[calls.len() - 1]
+
+                if spaced(before, prev, prev_starts, t, in_call) then b.push(" ")
+
+            b.push(if t.stop > t.pos then self.text[t.pos..<t.stop] else t.text)
+
+            if sym_is(t, "(") || sym_is(t, "[") then calls.push(sym_is(t, "(") && prev.kind == TIdent)
+            elif (sym_is(t, ")") || sym_is(t, "]")) && calls.len() > 0 then calls.truncate(calls.len() - 1)
+
+            before = prev
+            prev = t
+            prev_starts = d >= 0
+
+        b.push("\n")
+        b.finish()
+    end standard_text
+end Quiet
+
+// Whether a space goes between `p` and `t` on a line of standard text. `before` is the token ahead
+// of `p`, `starts` whether `p` starts its line, and `in_call` whether `t` is among a call's
+// parameters, where `:` gives a field width.
+private spaced(before: Token, p: Token, starts: bool, t: Token, in_call: bool) -> bool
+    if t.kind == TComment || p.kind == TComment then return true
+
+    if t.kind == TSym
+        if sym_in(t, [";", ",", ")", "]", ".", "..", ":"]) then return false
+
+        val after_value = p.kind == TIdent || sym_is(p, ")") || sym_is(p, "]") || sym_is(p, "^")
+
+        if (sym_is(t, "^") || sym_is(t, "[") || sym_is(t, "(")) && after_value then return false
+
+    if p.kind == TSym
+        if sym_in(p, ["(", "[", ".", ".."]) then return false
+
+        if sym_is(p, "^") then return t.kind == TSym
+
+        if sym_is(p, ":") && in_call then return false
+
+        if (sym_is(p, "-") || sym_is(p, "+")) && (starts || before.kind == TSym && !sym_in(before, [")", "]", "^", "end"]))
+            return false
+
+    true

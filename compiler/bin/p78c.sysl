@@ -1,17 +1,20 @@
-// `p78c prog.pas [-o prog.p78] [-S]`: compile a Pascal program to a code file. Without `-o` the file
-// is written beside the source with `.p78` in place of `.pas`; with `-S` the p-code text is written
-// instead, to `prog.pa`, which `p78as` assembles. A compile error is printed to stderr as
-// `file:line:col: message`, and the exit status is 1.
+// `p78c prog.pas [-o prog.p78] [-S | -P]`: compile a Pascal program to a code file. A `.qp` program is
+// in quiet syntax (`docs/quiet.md`). Without `-o` the file is written beside the source with `.p78` in
+// place of `.pas` or `.qp`; with `-S` the p-code text is written instead, to `prog.pa`, which `p78as`
+// assembles; with `-P` a quiet-syntax program is written as the standard Pascal it stands for, to
+// `prog.pas`. A compile error is printed to stderr as `file:line:col: message`, and the exit status
+// is 1.
 
 import sysl.fs.{read_bytes, write_bytes}
 import sysl.text.from_utf8_lossy
 import pcode.sh.sysl.pascal78.pcode.write
-import sh.sysl.pascal78.compiler.{compile, compile_text, located}
+import sh.sysl.pascal78.compiler.{compile, compile_source, is_quiet, located, quiet_standard}
 
-private val usage = "usage: p78c <prog.pas> [-o <out>] [-S]\n" +
-                    "  compiles prog.pas to the p-code file prog.p78\n" +
+private val usage = "usage: p78c <prog.pas | prog.qp> [-o <out>] [-S | -P]\n" +
+                    "  compiles prog.pas, or prog.qp in quiet syntax, to the p-code file prog.p78\n" +
                     "  -o <out>  write to <out> instead\n" +
-                    "  -S        write the p-code as assembler text (prog.pa) instead of the code file"
+                    "  -S        write the p-code as assembler text (prog.pa) instead of the code file\n" +
+                    "  -P        write the quiet-syntax prog.qp as standard Pascal (prog.pas), comments kept"
 
 private fail(message: string) -> never
     eprints(s"${message}\n")
@@ -21,6 +24,7 @@ main(args: []string)
     var input = ""
     var output = ""
     var text_out = false
+    var pascal_out = false
     var i = 1
 
     while i < args.len
@@ -32,25 +36,35 @@ main(args: []string)
         elif args[i] == "-S" then
             text_out = true
             i += 1
+        elif args[i] == "-P" then
+            pascal_out = true
+            i += 1
         elif input != "" then
             fail(usage)
         else
             input = args[i]
             i += 1
 
-    if input == "" then fail(usage)
+    if input == "" || text_out && pascal_out then fail(usage)
+
+    if pascal_out && !is_quiet(input) then fail(s"p78c: '-P' writes a quiet-syntax program (.qp) as standard Pascal; '$input' is not one")
 
     if output == "" then
-        val stem = if input.ends_with(".pas") then input[0..<input.bytes.len - 4] else input
+        val n = input.bytes.len
+        val stem = if input.ends_with(".pas") then input[0..<n - 4] elif is_quiet(input) then input[0..<n - 3] else input
 
-        output = if text_out then s"$stem.pa" else s"$stem.p78"
+        output = if text_out then s"$stem.pa" elif pascal_out then s"$stem.pas" else s"$stem.p78"
 
     val bytes = read_bytes(input) match
         Ok(b) -> b
         Err(e) -> fail(s"p78c: cannot read '$input': $e")
     val source = from_utf8_lossy(bytes.view())
-    val out = if text_out
-        compile_text(source) match
+    val out = if pascal_out
+        quiet_standard(source) match
+            Ok(t) -> t.bytes
+            Err(e) -> fail(located(input, source, e))
+    elif text_out
+        compile_source(input, source) match
             Ok(t) -> t.bytes
             Err(e) -> fail(located(input, source, e))
     else

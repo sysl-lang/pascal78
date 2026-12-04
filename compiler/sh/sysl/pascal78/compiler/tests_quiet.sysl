@@ -1,0 +1,675 @@
+module sh.sysl.pascal78.compiler
+@tests
+
+// Quiet syntax: each rule as the standard text a quiet program stands for, the p-code of the two
+// compared where the rule decides what a program means, and the errors.
+
+// The standard text of the quiet program `src`, or its error as `line:col: message`.
+private std(src: string) -> string
+    quiet_standard(src) match
+        Ok(t) -> t
+        Err(e) ->
+            val m = located("t", src, e)
+
+            m[2..<m.bytes.len]
+
+// The error compiling the quiet program `src` gives, as `line:col: message`; "ok" when it compiles.
+private qerrs(src: string) -> string
+    compile("t.qp", src) match
+        Ok(_) -> "ok"
+        Err(e) -> if e.starts_with("t.qp:") then e[5..<e.bytes.len] else e
+
+// Asserts the quiet program `quiet` compiles to the p-code the standard program `standard` does.
+private same_code(quiet: string, standard: string)
+    val q = compile_source("t.qp", quiet) match
+        Ok(t) -> t
+        Err(e) -> panic(located("t.qp", quiet, e))
+
+    assert_eq(q, pcode_of(standard))
+
+@test
+quiet_a_program_needs_no_begin_end()
+    assert_eq(std("program p(output)\nwriteln('hi')\nwriteln('there')\n"),
+        "program p(output);\nbegin\n  writeln('hi');\n  writeln('there')\nend.\n")
+
+@test
+quiet_a_program_with_no_statements()
+    assert_eq(std("program p(output)\nvar i: integer\n"), "program p(output);\nvar i: integer;\nbegin\nend.\n")
+
+@test
+quiet_if_elif_else_blocks()
+    val src = """
+        program p(output)
+        var d, near: integer
+        d := 5
+        if d = 0 then
+          writeln('origin')
+        elif d < 100 then
+          writeln('near')
+          near := near + 1
+        else
+          writeln('far')
+        """
+    val want = """
+        program p(output);
+        var d, near: integer;
+        begin
+          d := 5;
+          if d = 0 then begin
+            writeln('origin')
+          end
+          else if d < 100 then begin
+            writeln('near');
+            near := near + 1
+          end
+          else begin
+            writeln('far')
+          end
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_elif_chains_inline_and_else_if()
+    val src = """
+        program p(output)
+        var d: integer
+        d := 5
+        if d = 0 then writeln('a')
+        elif d = 1 then writeln('b')
+        else if d = 2 then
+          writeln('c')
+        elif d = 3 then writeln('d')
+        else writeln('e')
+        """
+    val want = """
+        program p(output);
+        var d: integer;
+        begin
+          d := 5;
+          if d = 0 then writeln('a')
+          else if d = 1 then writeln('b')
+          else if d = 2 then begin
+            writeln('c')
+          end
+          else if d = 3 then writeln('d')
+          else writeln('e')
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_an_else_line_pairs_with_the_if_starting_a_line_at_its_indent()
+    val block = """
+        program p(output)
+        var a, b: boolean
+        if a then
+          if b then writeln('ab')
+        else
+          writeln('not a')
+        """
+
+    assert_eq(std(block), """
+        program p(output);
+        var a, b: boolean;
+        begin
+          if a then begin
+            if b then writeln('ab')
+          end
+          else begin
+            writeln('not a')
+          end
+        end.
+        """)
+
+    val inline = "program p(output)\nvar a, b: boolean\nif a then if b then writeln('ab')\nelse writeln('not a')\n"
+    val want = "program p(output);\nvar a, b: boolean;\nbegin\n  if a then begin if b then writeln('ab') end\n  else writeln('not a')\nend.\n"
+
+    assert_eq(std(inline), want)
+    same_code(inline, want)
+
+    // Within one line, the Report's rule: the else is the inner if's.
+    val one = "program p(output)\nvar a, b: boolean\nif a then if b then writeln('ab') else writeln('a only')\n"
+
+    same_code(one, "program p(output);\nvar a, b: boolean;\nbegin\n  if a then if b then writeln('ab') else writeln('a only')\nend.\n")
+
+@test
+quiet_an_inline_then_without_an_if_is_not_bracketed()
+    assert_eq(std("program p(output)\nvar a: boolean\nif a then writeln(1)\nelse writeln(2)\n"),
+        "program p(output);\nvar a: boolean;\nbegin\n  if a then writeln(1)\n  else writeln(2)\nend.\n")
+
+@test
+quiet_case_arms_with_and_without_blocks()
+    val src = """
+        program p(input, output)
+        var
+          ch: char
+          vowels, spaces: integer
+          last: char
+        read(ch)
+        case ch of
+          'a', 'e', 'i', 'o', 'u':
+            vowels := vowels + 1
+            last := ch
+          ' ': spaces := spaces + 1
+          '.':
+        """
+    val want = """
+        program p(input, output);
+        var
+          ch: char;
+          vowels, spaces: integer;
+          last: char;
+        begin
+          read(ch);
+          case ch of
+            'a', 'e', 'i', 'o', 'u': begin
+              vowels := vowels + 1;
+              last := ch
+            end;
+            ' ': spaces := spaces + 1;
+            '.':
+          end
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_case_labels_that_are_signed()
+    assert_eq(std("program p(output)\nvar k: integer\ncase k of\n  1: k := 2\n  -5: k := 3\n  +7:\n    k := 4\n"),
+        "program p(output);\nvar k: integer;\nbegin\n  case k of\n    1: k := 2;\n    -5: k := 3;\n    +7: begin\n      k := 4\n    end\n  end\nend.\n")
+
+@test
+quiet_a_case_arm_with_an_if_block()
+    assert_eq(std("program p(output)\nvar k: integer\ncase k of\n  1: if k > 0 then\n    k := 2\n"),
+        "program p(output);\nvar k: integer;\nbegin\n  case k of\n    1: if k > 0 then begin\n      k := 2\n    end\n  end\nend.\n")
+
+@test
+quiet_repeat_until()
+    val src = """
+        program p(input, output)
+        var
+          ch: char
+          n: integer
+        n := 0
+        repeat
+          read(ch)
+          n := n + 1
+        until ch = '.'
+        repeat n := n - 1 until n <= 0
+        repeat
+        until true
+        """
+    val want = """
+        program p(input, output);
+        var
+          ch: char;
+          n: integer;
+        begin
+          n := 0;
+          repeat
+            read(ch);
+            n := n + 1
+          until ch = '.';
+          repeat n := n - 1 until n <= 0;
+          repeat
+          until true
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_while_for_with_blocks()
+    assert_eq(std("program p(output)\nvar i: integer\nwhile i < 3 do\n  i := i + 1\nfor i := 1 to 2 do\n  writeln(i)\nwhile i > 0 do i := i - 1\n"),
+        "program p(output);\nvar i: integer;\nbegin\n  while i < 3 do begin\n    i := i + 1\n  end;\n  for i := 1 to 2 do begin\n    writeln(i)\n  end;\n  while i > 0 do i := i - 1\nend.\n")
+
+@test
+quiet_an_empty_statement_after_do()
+    assert_eq(std("program p(input)\nwhile not eof do ;\n"), "program p(input);\nbegin\n  while not eof do\nend.\n")
+
+@test
+quiet_a_line_goes_on_inside_brackets()
+    assert_eq(std("program p(output)\nvar a, b: integer\nwriteln(a, b\n  , a)\nb := (a\n  + 1)\n"),
+        "program p(output);\nvar a, b: integer;\nbegin\n  writeln(a, b, a);\n  b := (a + 1)\nend.\n")
+
+@test
+quiet_a_line_goes_on_after_an_operator_a_comma_or_an_assignment()
+    assert_eq(std("program p(output)\nvar a, b: integer\na := 1 +\n  2\nb :=\n  a * 3\nwriteln(a,\n  b)\n"),
+        "program p(output);\nvar a, b: integer;\nbegin\n  a := 1 + 2;\n  b := a * 3;\n  writeln(a, b)\nend.\n")
+
+@test
+quiet_a_line_goes_on_before_an_operator()
+    val src = "program p(output)\nvar a, b: integer\na := a\n  * b\nif (a > 0)\n    and (b > 0) then\n  a := 1\nb := a\n  - b\n"
+
+    assert_eq(std(src),
+        "program p(output);\nvar a, b: integer;\nbegin\n  a := a * b;\n  if (a > 0) and (b > 0) then begin\n    a := 1\n  end;\n  b := a - b\nend.\n")
+
+@test
+quiet_a_sign_at_the_same_indent_starts_a_line()
+    // A line starting with a sign at its statement's own indent is a statement of its own.
+    assert_eq(qerrs("program p(output)\nvar a: integer\na := 1\n-a\n"), "4:1: a statement expected, found '-'")
+
+@test
+quiet_inline_and_trailing_semicolons()
+    val src = "program p(output)\nvar a, b: integer\na := 1; b := 2\na := 3;\nif a = 1 then b := 2;\nelse b := 3;\nwriteln(a, b);\n"
+    val want = "program p(output);\nvar a, b: integer;\nbegin\n  a := 1;\n  b := 2;\n  a := 3;\n  if a = 1 then b := 2\n  else b := 3;\n  writeln(a, b)\nend.\n"
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_sections_inline_and_as_blocks()
+    val src = """
+        program p(output)
+        label 10
+        const
+          max = 10
+          min = 1
+        type range = min..max
+        var
+          i: range
+          c: (red, green)
+        i := max
+        10: writeln(i)
+        """
+    val want = """
+        program p(output);
+        label 10;
+        const
+          max = 10;
+          min = 1;
+        type range = min..max;
+        var
+          i: range;
+          c: (red, green);
+        begin
+          i := max;
+          10: writeln(i)
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_routines_with_locals_and_nested_routines()
+    val src = """
+        program p(output)
+        var r, s: integer
+
+        procedure swap(var a, b: integer)
+          var t: integer
+          t := a
+          a := b
+          b := t
+
+        function twice(x: integer): integer
+          function inner(y: integer): integer
+            inner := y + y
+          twice := inner(x)
+
+        r := twice(2)
+        swap(r, s)
+        writeln(r, s)
+        """
+    val want = """
+        program p(output);
+        var r, s: integer;
+        procedure swap(var a, b: integer);
+          var t: integer;
+        begin
+          t := a;
+          a := b;
+          b := t
+        end;
+        function twice(x: integer): integer;
+          function inner(y: integer): integer;
+          begin
+            inner := y + y
+          end;
+        begin
+          twice := inner(x)
+        end;
+        begin
+          r := twice(2);
+          swap(r, s);
+          writeln(r, s)
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_a_routine_with_only_declarations()
+    assert_eq(std("program p(output)\nprocedure q\n  var i: integer\nq\n"),
+        "program p(output);\nprocedure q;\n  var i: integer;\nbegin\nend;\nbegin\n  q\nend.\n")
+
+@test
+quiet_forward_with_and_without_its_semicolon()
+    val src = """
+        program p(output)
+        function g(n: integer): integer forward
+        procedure h; forward
+        function f(n: integer): integer
+          f := g(n) + 1
+        function g
+          g := n * 2
+        procedure h
+          writeln(f(3))
+        h
+        """
+    val want = """
+        program p(output);
+        function g(n: integer): integer; forward;
+        procedure h; forward;
+        function f(n: integer): integer;
+        begin
+          f := g(n) + 1
+        end;
+        function g;
+        begin
+          g := n * 2
+        end;
+        procedure h;
+        begin
+          writeln(f(3))
+        end;
+        begin
+          h
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_a_newline_between_parameter_groups_is_a_semicolon()
+    val src = """
+        program p(output)
+        var good: boolean
+        procedure plot(x,
+                       y: integer
+                       var ok: boolean
+                       var
+                         n: integer)
+          ok := x < y
+        plot(1, 2, good, good)
+        """
+
+    assert_eq(std(src), """
+        program p(output);
+        var good: boolean;
+        procedure plot(x, y: integer; var ok: boolean; var n: integer);
+        begin
+          ok := x < y
+        end;
+        begin
+          plot(1, 2, good, good)
+        end.
+        """)
+
+@test
+quiet_records_with_variants()
+    val src = """
+        program p(output)
+        type
+          shape = (circle, rect, tri)
+          point = record x, y: integer end
+          figure = record
+            at: point
+            case kind: shape of
+              circle:
+                r: integer
+              rect: (w, h: integer)
+              tri:
+        var f: figure
+        f.kind := circle
+        f.r := 2
+        """
+    val want = """
+        program p(output);
+        type
+          shape = (circle, rect, tri);
+          point = record x, y: integer end;
+          figure = record
+            at: point;
+            case kind: shape of
+              circle: (
+                r: integer
+              );
+              rect: (w, h: integer);
+              tri: ()
+          end;
+        var f: figure;
+        begin
+          f.kind := circle;
+          f.r := 2
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_nested_records_and_an_empty_one()
+    assert_eq(std("program p(output)\ntype\n  e = record end\n  t = packed record\n    inner: record\n      a: char\n    b: integer\nvar v: record\n  c: e\nv.c := v.c\n"),
+        "program p(output);\ntype\n  e = record end;\n  t = packed record\n    inner: record\n      a: char\n    end;\n    b: integer\n  end;\nvar v: record\n  c: e\nend;\nbegin\n  v.c := v.c\nend.\n")
+
+@test
+quiet_a_variant_with_a_nested_variant_part()
+    assert_eq(std("program p(output)\ntype t = record\n  case b: boolean of\n    true:\n      case c: char of\n        'a': (n: integer)\n    false: ()\nwriteln\n"),
+        "program p(output);\ntype t = record\n  case b: boolean of\n    true: (\n      case c: char of\n        'a': (n: integer)\n    );\n    false: ()\nend;\nbegin\n  writeln\nend.\n")
+
+@test
+quiet_numeric_labels_and_a_label_alone()
+    val src = """
+        program p(output)
+        label 1, 2
+        var i: integer
+        i := 0
+        1: i := i + 1
+        if i < 3 then goto 1
+        goto 2
+        writeln('skipped')
+        2:
+        """
+    val want = """
+        program p(output);
+        label 1, 2;
+        var i: integer;
+        begin
+          i := 0;
+          1: i := i + 1;
+          if i < 3 then goto 1;
+          goto 2;
+          writeln('skipped');
+          2:
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_a_labelled_if_pairs_with_its_else()
+    assert_eq(std("program p(output)\nlabel 5\nvar a: boolean\n5: if a then\n  a := false\nelse a := true\n"),
+        "program p(output);\nlabel 5;\nvar a: boolean;\nbegin\n  5: if a then begin\n    a := false\n  end\n  else a := true\nend.\n")
+
+@test
+quiet_begin_end_is_an_escape_hatch()
+    val src = """
+        program p(output)
+        procedure nothing
+          begin end
+        procedure shown
+          begin
+            writeln('a')
+          end
+        nothing
+        shown
+        if true then begin
+          writeln('b')
+        end
+        else writeln('c')
+        begin writeln('d'); writeln('e') end
+        begin
+        end
+        """
+    val want = """
+        program p(output);
+        procedure nothing;
+        begin end;
+        procedure shown;
+        begin
+          writeln('a')
+        end;
+        begin
+          nothing;
+          shown;
+          if true then begin
+            writeln('b')
+          end
+          else writeln('c');
+          begin writeln('d'); writeln('e') end;
+          begin
+          end
+        end.
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_a_body_of_two_compounds_is_bracketed()
+    assert_eq(std("program p(output)\nprocedure q\n  begin end; begin end\nq\n"),
+        "program p(output);\nprocedure q;\nbegin\n  begin end;\n  begin end\nend;\nbegin\n  q\nend.\n")
+
+@test
+quiet_comments_and_blank_lines_do_not_indent()
+    val src = """
+        program p(output)
+        { header comment }
+        var i: integer
+
+          { an indented comment line }
+        i := 1 { trailing }
+        (*$R+*)
+        if i = 1 then
+            { deeper comment }
+          writeln('one')
+
+        { the end }
+        """
+    val want = """
+        program p(output);
+        { header comment }
+        var i: integer;
+        begin
+          { an indented comment line }
+          i := 1; { trailing }
+          (*$R+*)
+          if i = 1 then begin
+            { deeper comment }
+            writeln('one')
+          end
+        end.
+        { the end }
+        """
+
+    assert_eq(std(src), want)
+    same_code(src, want)
+
+@test
+quiet_a_comment_after_an_opener_stays_on_its_line()
+    assert_eq(std("program p(output)\nif true then { why }\n  writeln\n"),
+        "program p(output);\nbegin\n  if true then begin { why }\n    writeln\n  end\nend.\n")
+
+@test
+quiet_a_multi_line_comment_keeps_its_lines()
+    assert_eq(std("program p(output)\n{ one\n  two }\nwriteln\n"), "program p(output);\nbegin\n  { one\n  two }\n  writeln\nend.\n")
+
+@test
+quiet_tokens_keep_their_spelling()
+    assert_eq(std("PROGRAM P(Output)\nVAR WriteMe: Integer\nWriteMe := 1.5E2 + (.1.)[1]\nwriteln('it''s')\n"),
+        "PROGRAM P(Output);\nVAR WriteMe: Integer;\nbegin\n  WriteMe := 1.5E2 + (.1.)[1];\n  writeln('it''s')\nend.\n")
+
+@test
+quiet_tabs_indent_like_spaces()
+    assert_eq(std("program p(output)\nif true then\n\twriteln\n"), "program p(output);\nbegin\n  if true then begin\n    writeln\n  end\nend.\n")
+
+@test
+quiet_elif_is_a_word_symbol_only_in_quiet_syntax()
+    assert_eq(qerrs("program p(output)\nvar elif: integer\nelif := 1\n"), "2:5: 'elif' is a word symbol in quiet syntax")
+    assert_eq(errs(prog("var elif: integer;", "elif := 1")), "ok")
+
+@test
+quiet_errors_of_indentation()
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then a := 2\n  a := 3\n"), "4:3: unexpected indent")
+    assert_eq(qerrs("  program p(output)\n"), "1:3: unexpected indent")
+    assert_eq(qerrs("program p(output)\n  writeln\n"), "2:3: unexpected indent")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then\n    a := 2\n  a := 3\n"),
+        "5:3: this line's indentation matches no line above it")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then\n \ta := 2\n"), "4:1: this line's indentation mixes tabs and spaces")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then\n  a := 2\nif a = 2 then\n\ta := 3\n"),
+        "6:1: this line is indented with tabs and an earlier one with spaces")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then\n\ta := 2\nif a = 2 then\n  a := 3\n"),
+        "6:1: this line is indented with spaces and an earlier one with tabs")
+    assert_eq(qerrs("program p(output)\nvar a: integer\na := 2\n  { a comment }\n"), "ok")
+
+@test
+quiet_errors_of_else_and_until()
+    assert_eq(qerrs("program p(output)\nvar a: integer\na := 1\nelse a := 2\n"),
+        "4:1: this 'else' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nwhile a = 1 do if a = 2 then a := 3\nelse a := 4\n"),
+        "4:1: this 'else' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nvar a: integer\ncase a of\n  1: if a = 2 then a := 3\n  else a := 4\n"),
+        "5:3: this 'else' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then a := 2\nelse a := 3\nelse a := 4\n"),
+        "5:1: this 'else' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then a := 2\nelif a = 2 then a := 3\n"), "ok")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nelif a = 2 then a := 3\n"),
+        "3:1: this 'elif' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nuntil a = 1\n"), "3:1: this 'until' has no 'repeat' at its indent to close")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nrepeat\n  a := 1\na := 2\n"), "3:1: this 'repeat' has no 'until' at its indent")
+
+@test
+quiet_errors_of_blocks()
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then\na := 2\n"),
+        "3:10: an indented block or a statement is expected after 'then'")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nwhile a = 1 do if a = 2 then\n  a := 3\n"),
+        "3:25: the statement this 'then' opens a block for must start its line")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nif a = 1 then a := 2 else\n  a := 3\n"),
+        "3:22: the statement this 'else' opens a block for must start its line")
+    assert_eq(qerrs("program p(output)\nvar a: integer\nelse while a = 1 do\n  a := 3\n"),
+        "3:1: this 'else' has no 'if' starting a line at its indent to pair with")
+    assert_eq(qerrs("program p(output)\nbegin\n  writeln\nwriteln\n"), "2:1: this 'begin' has no 'end' at its indent")
+    assert_eq(qerrs("program p(output)\nbegin\n  writeln\nend writeln\n"), "4:5: the 'end' of a 'begin' ending a line is alone on its line")
+    assert_eq(qerrs("program p(output)\nend\n"), "2:1: this 'end' has no 'begin' at its indent to close")
+
+@test
+quiet_errors_of_declarations()
+    assert_eq(qerrs("program p(output)\nprocedure q\nwriteln\n"), "2:1: the heading of 'q' has neither a block indented under it nor 'forward'")
+    assert_eq(qerrs("program p(output)\nprocedure q forward\n  writeln\n"), "3:3: unexpected indent")
+    assert_eq(qerrs("program p(output)\nvar\nwriteln\n"), "2:1: 'var' has neither a declaration after it nor an indented block of them")
+    assert_eq(qerrs("program p(output)\nvar i: integer\n  j: integer\n"), "3:3: unexpected indent")
+    assert_eq(qerrs("program p(output)\nwriteln\nvar i: integer\n"), "3:1: a block's declarations come before its statements")
+    assert_eq(qerrs("program p(output)\ntype t = record\nwriteln\n"), "2:10: this record has no fields indented under it; an empty one is 'record end'")
+    assert_eq(qerrs("program p(output)\ntype t = record\n  case b: boolean of\n    true: ()\n  c: char\nwriteln\n"),
+        "5:3: the variant part ends the field list")
+    assert_eq(qerrs("program p(output)\ntype t = record\n  case b: boolean of\nwriteln\n"), "3:19: 'of' has no variants indented under it")
+    assert_eq(qerrs("program p(output)\ntype t = record\n  case b: boolean of\n    true: (n: integer)\n      m: integer\nwriteln\n"), "5:7: unexpected indent")
+
+@test
+quiet_a_parse_error_points_into_the_quiet_text()
+    // The `)` the parser wants goes where the line's text ends.
+    assert_eq(qerrs("program p(output)\nwriteln(1\n"), "2:10: ')' expected, found 'end'")
+    assert_eq(qerrs("program p(output)\nvar i: integer\ni := \n  i + j\n"), "4:7: 'j' is not declared")

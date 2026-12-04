@@ -1,16 +1,16 @@
 module sh.sysl.pascal78.pmachine
 @tests
 
-// The Pascal programs under `tests/pascal/`, compiled and run end to end: each `X.pas` is compiled,
-// run over `X.in` (or no input), and must write exactly `X.out` and end with exactly the trap report
-// in `X.trap`, or halt where there is none. Its external files are `X.F` for program parameter `F`
-// (absent: the file does not exist), and each `X.F.out` is what file `F` must hold after the run
-// (`docs/pcode.md` § 11).
+// The Pascal programs under `tests/pascal/`, compiled and run end to end: each `X.pas`, and each
+// `X.qp` in quiet syntax (`docs/quiet.md`), is compiled, run over `X.in` (or no input), and must
+// write exactly `X.out` and end with exactly the trap report in `X.trap`, or halt where there is
+// none. Its external files are `X.F` for program parameter `F` (absent: the file does not exist), and
+// each `X.F.out` is what file `F` must hold after the run (`docs/pcode.md` § 11).
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.text.from_utf8_lossy
-import compiler.sh.sysl.pascal78.compiler.compile
+import compiler.sh.sysl.pascal78.compiler.{compile, compile_source, compile_text, quiet_standard}
 
 val PASCAL = embed_dir("../../../../../tests/pascal")
 
@@ -30,7 +30,7 @@ private fixtures(stem: string) -> Map[string, Buf[u8]]
 
         val name = f.path[stem.bytes.len + 1..<f.path.bytes.len]
 
-        if name.index_of(".").is_some() || name == "pas" || name == "in" || name == "out" || name == "trap" then continue
+        if name.index_of(".").is_some() || name == "pas" || name == "qp" || name == "in" || name == "out" || name == "trap" then continue
 
         var b: Buf[u8] = buf()
 
@@ -39,11 +39,12 @@ private fixtures(stem: string) -> Map[string, Buf[u8]]
 
     m
 
-// What running `tests/pascal/<stem>.pas` shows: its output, then its trap report or a compile error,
-// then each external file that has a `<stem>.F.out`, as `== F ==` and its contents.
+// What running `tests/pascal/<stem>.pas` (or `<stem>.qp`) shows: its output, then its trap report or
+// a compile error, then each external file that has a `<stem>.F.out`, as `== F ==` and its contents.
 pascal_run(stem: string) -> string
-    val src = pfile(s"$stem.pas").unwrap()
-    val f = compile(s"$stem.pas", src) match
+    val name = if pfile(s"$stem.pas").is_some() then s"$stem.pas" else s"$stem.qp"
+    val src = pfile(name).unwrap()
+    val f = compile(name, src) match
         Ok(f) -> f
         Err(e) -> return s"compile error: $e\n"
     val r = run_with_files(f, pfile(s"$stem.in").unwrap_or("").bytes, fixtures(stem), 50_000_000) match
@@ -73,19 +74,46 @@ private want_files(stem: string) -> Buf[string]
 
     names
 
-@test
-pas_every_program_writes_its_output_and_files_and_traps_as_written()
+// Runs every program under `tests/pascal/` whose name ends with `ext`; how many there were.
+private run_every(ext: string) -> int
     var ran = 0
 
     for f in PASCAL
-        if !f.path.ends_with(".pas") then continue
+        if !f.path.ends_with(ext) then continue
 
-        val stem = f.path[0..<f.path.bytes.len - 4]
-        var want = pfile(s"$stem.out").unwrap_or(s"(tests/pascal/$stem.pas has no $stem.out)\n") + pfile(s"$stem.trap").unwrap_or("")
+        val stem = f.path[0..<f.path.bytes.len - ext.bytes.len]
+        var want = pfile(s"$stem.out").unwrap_or(s"(tests/pascal/${f.path} has no $stem.out)\n") + pfile(s"$stem.trap").unwrap_or("")
 
         for name in want_files(stem) do want = want + s"== $name ==\n${pfile(s"$stem.$name.out").unwrap()}"
 
         assert_eq(s"$stem:\n${pascal_run(stem)}", s"$stem:\n$want")
         ran += 1
 
-    assert_eq(ran, 55)
+    ran
+
+@test
+pas_every_program_writes_its_output_and_files_and_traps_as_written()
+    assert_eq(run_every(".pas"), 55)
+
+@test
+pas_every_quiet_program_writes_its_output_and_files_and_traps_as_written()
+    assert_eq(run_every(".qp"), 4)
+
+@test
+pas_every_quiet_programs_standard_text_compiles_to_its_own_code()
+    var checked = 0
+
+    for f in PASCAL
+        if !f.path.ends_with(".qp") then continue
+
+        val src = from_utf8_lossy(f.bytes)
+        val quiet = compile_source(f.path, src).unwrap()
+        val text = quiet_standard(src).unwrap()
+        val standard = compile_text(text) match
+            Ok(t) -> t
+            Err(e) -> panic(s"${f.path}: the standard text does not compile: ${e.msg} at ${e.pos}\n$text")
+
+        assert_eq(s"${f.path}:\n$standard", s"${f.path}:\n$quiet")
+        checked += 1
+
+    assert_eq(checked, 4)

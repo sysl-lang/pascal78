@@ -1,5 +1,5 @@
 // `p78run prog.p78` runs a code file; `p78run prog.pa` assembles p-code text first, and `p78run
-// prog.pas` compiles Pascal first. The console is stdin and stdout. Each `name=path` after the program
+// prog.pas` compiles Pascal first (`prog.qp`, Pascal in quiet syntax, likewise). The console is stdin and stdout. Each `name=path` after the program
 // binds the program parameter `name` (an external file) to the host file `path`; a parameter given no
 // path is the file of its own name in the current directory (`docs/pcode.md` § 10). A trap is reported
 // on stderr (§ 5) and the exit status is 2; a file that cannot be read, compiled, assembled or loaded
@@ -17,7 +17,7 @@ private fail(message: string) -> never
     eprints(s"p78run: ${message}\n")
     exit(1)
 
-private val USAGE = "usage: p78run <prog.pas | prog.p78 | prog.pa> [name=path ...]"
+private val USAGE = "usage: p78run <prog.pas | prog.qp | prog.p78 | prog.pa> [name=path ...]"
 
 main(args: []string)
     if args.len < 2 then fail(USAGE)
@@ -35,7 +35,7 @@ main(args: []string)
     val bytes = read_bytes(name) match
         Ok(b) -> b
         Err(e) -> fail(s"cannot read '$name': $e")
-    val file = if name.ends_with(".pas")
+    val file = if name.ends_with(".pas") || name.ends_with(".qp")
         compile(name, from_utf8_lossy(bytes.view())) match
             Ok(f) -> f
             Err(e) ->

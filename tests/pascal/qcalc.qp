@@ -1,0 +1,68 @@
+program calc(input, output)
+{ A recursive descent calculator in quiet syntax: each input line is an integer expression with
+  + - * / ( ) and unary minus; its value is printed, or where it went wrong. A syntax error leaves by
+  a goto. calc.pas in standard syntax. }
+label 1, 2, 9
+var ch: char
+
+procedure next
+  repeat
+    if eoln then ch := '.' else read(ch)
+  until ch <> ' '
+
+procedure error(msg: char)
+  writeln('error ', msg)
+  goto 9
+
+function expression: integer; forward
+
+function factor: integer
+  var v: integer
+  if ch = '(' then
+    next
+    v := expression
+    if ch <> ')' then error(')')
+    next
+    factor := v
+  elif ch = '-' then
+    next
+    factor := -factor
+  elif ch in ['0'..'9'] then
+    v := 0
+    while ch in ['0'..'9'] do
+      v := 10 * v
+        + (ord(ch) - ord('0'))
+      next
+    factor := v
+  else error('f')
+
+function term: integer
+  var
+    v: integer
+    op: char
+  v := factor
+  while ch in ['*', '/'] do
+    op := ch
+    next
+    if op = '*' then v := v * factor else v := v div factor
+  term := v
+
+function expression
+  var
+    v: integer
+    op: char
+  v := term
+  while (ch = '+') or
+        (ch = '-') do
+    op := ch
+    next
+    if op = '+' then v := v + term else v := v - term
+  expression := v
+
+1: if eof then goto 2
+next
+writeln(expression:1)
+if ch <> '.' then error('.')
+9: readln
+goto 1
+2:

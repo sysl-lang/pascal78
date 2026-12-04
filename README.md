@@ -46,6 +46,37 @@ pmachine/p78run hanoi.p78
 A compile error is printed as `file:line:col: message` and exits 1; a run-time error ends the
 program with a trap report (`p-machine trap: RANGE at …`) and exits 2.
 
+### Quiet syntax
+
+A program in a `.qp` file is written in **quiet syntax** ([`docs/quiet.md`](docs/quiet.md)): the
+same language, with an indented block standing for `begin … end`, a newline ending a statement, and
+`elif` for `else if`. `p78c` and `p78run` take a `.qp` wherever they take a `.pas`:
+
+```pascal
+program squares(output)
+var i: integer
+
+procedure show(n: integer)
+  if odd(n) then
+    write(n * n:4)
+  elif n = 0 then
+    write('zero')
+  else
+    write(-n * n:4)
+
+for i := 0 to 5 do
+  show(i)
+writeln
+```
+
+```
+pmachine/p78run tests/pascal/qqueens.qp
+compiler/p78c -P tests/pascal/qcalc.qp -o calc-standard.pas
+```
+
+`p78c -P` writes the standard Pascal a quiet program stands for — comments kept, a statement to a
+line, indented by block — so a quiet program can always be taken back to the Report's syntax.
+
 The language is the Report's, with the choices it leaves to an implementation made as follows:
 integers are 16 bits (`maxint` is 32767), reals are IEEE binary32, a set's elements lie in 0..255,
 identifiers and word symbols may be written in either case and every character of a name counts,
@@ -75,11 +106,11 @@ A sysl workspace:
 | Directory | What it is |
 | --- | --- |
 | `pcode/` | the p-code as data — opcodes, the code file written and read — with the assembler and disassembler; `bin/p78as.sysl` (`p78as in.pa [-o out.p78]`) and `bin/p78dis.sysl` |
-| `compiler/` | the Pascal compiler; `bin/p78c.sysl` (`p78c prog.pas [-o out.p78] [-S]`) |
-| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78 [name=path …]`, `prog.pa` to assemble first, or `prog.pas` to compile first) |
+| `compiler/` | the Pascal compiler; `bin/p78c.sysl` (`p78c prog.pas [-o out.p78] [-S]`, `prog.qp` in quiet syntax, `-P` to write it as standard Pascal) |
+| `pmachine/` | the interpreter; `bin/p78run.sysl` (`p78run prog.p78 [name=path …]`, `prog.pa` to assemble first, or `prog.pas` or `prog.qp` to compile first) |
 | `tests/pcode/` | the conformance programs: p-code text, with the output each must produce, and the files it reads and must leave |
 | `tests/pascal/` | Pascal programs, with their input and files, the output and files each must produce and the trap it must end with, compiled and run end to end |
-| `docs/` | the p-machine's specification |
+| `docs/` | the p-machine's specification, and quiet syntax's |
 
 ```
 sysl test .
