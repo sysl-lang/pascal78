@@ -1,0 +1,7 @@
+target/
+.sysl/
+pcode/pcode
+pcode/p78as
+pcode/p78dis
+pmachine/pmachine
+pmachine/p78run
