@@ -1,0 +1,35 @@
+; Console input: a count, that many integers across lines (summed), then a line echoed character by
+; character up to its end; the sum last.
+.proc main 1 0 4            ; n at 8, sum at 10
+    CSP RDI
+    STL 8
+loop:                       ; while n > 0: read(x); sum := sum + x; n := n - 1
+    LDL 8
+    LDCB 0
+    GRTI
+    FJP lines
+    LDL 10
+    CSP RDI
+    ADI
+    STL 10
+    LDL 8
+    DECI 1
+    STL 8
+    UJP loop
+lines:
+    CSP RLN
+echo:                       ; while not eoln: read(c); write(c)
+    CSP EOL
+    NOT
+    FJP done
+    CSP RDC
+    LDCB 1
+    CSP WRC
+    UJP echo
+done:
+    CSP WLN
+    LDL 10
+    LDCB 4
+    CSP WRI
+    CSP WLN
+    RET 0

@@ -1,0 +1,37 @@
+; Strings as packed arrays of char: comparison, assignment by MOV, an element stored by index, and
+; writing in a field.
+.const a "APPLE"
+.const b "APRIL"
+.proc main 1 0 6            ; buf: packed array [1..5] of char at 8
+    LCA a                   ; write(a < b:6, a = b:6)
+    LCA b
+    LESM 5
+    LDCB 6
+    CSP WRB
+    LCA a
+    LCA b
+    EQUM 5
+    LDCB 6
+    CSP WRB
+    CSP WLN
+    LLA 8                   ; buf := b
+    LCA b
+    MOV 5
+    LLA 8                   ; buf[3] := 'P'
+    LDCB 3
+    CHK 1 5
+    DECI 1
+    IXA 1
+    LDCB 'P'
+    STB
+    LLA 8                   ; write(buf:7)
+    LDCB 5
+    LDCB 7
+    CSP WRS
+    LLA 8                   ; the first three of buf and of a are equal
+    LCA a
+    EQUM 3
+    LDCB 6
+    CSP WRB
+    CSP WLN
+    RET 0

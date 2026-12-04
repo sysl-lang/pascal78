@@ -1,0 +1,42 @@
+; Two segments: MAIN calls OTHER's f, which writes from its own pool, calls back into MAIN for g
+; (which reads a global), and calls its own h.
+.segment MAIN
+.entry main
+.const m "M"
+.proc main 1 0 2            ; g at 8
+    LDCI 77
+    STL 8
+    CXP OTHER f
+    LCA m
+    LDCB 1
+    LDCB 1
+    CSP WRS
+    CSP WLN
+    RET 0
+
+.proc g 2 0 0
+    LDG 8
+    LDCB 4
+    CSP WRI
+    RET 0
+
+.segment OTHER
+.const o "O"
+.proc f 2 0 0
+    LCA o
+    LDCB 1
+    LDCB 1
+    CSP WRS
+    CXP MAIN g
+    LDCB 3
+    LDCB 4
+    CALL h
+    LDCB 4
+    CSP WRI
+    RET 0
+
+.proc h 2 4 0               ; a + b
+    LDL 10
+    LDL 8
+    ADI
+    RET 1

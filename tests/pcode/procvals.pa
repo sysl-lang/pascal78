@@ -1,0 +1,41 @@
+; Procedures as parameters: apply(f, x) writes f(f(x)). addk, nested in outer, reads outer's k
+; through the static link its procedure value carries.
+.proc main 1 0 0
+    CALL outer
+    CSP WLN
+    RET 0
+
+.proc outer 2 0 2           ; k at 8
+    LDCI 100
+    STL 8
+    LPA addk                ; apply(addk, 5)
+    LDCB 5
+    CALL apply
+    LPA double              ; apply(double, 5)
+    LDCB 5
+    CALL apply
+    RET 0
+
+.proc apply 2 6 0           ; x at 8, f's procedure at 10 and static link at 12
+    LDL 8
+    LDL 12
+    LDL 10
+    CALLF
+    LDL 12
+    LDL 10
+    CALLF
+    LDCB 6
+    CSP WRI
+    RET 0
+
+.proc addk 3 2 0            ; x + k
+    LDL 8
+    LDI 1 8
+    ADI
+    RET 1
+
+.proc double 2 2 0
+    LDL 8
+    LDCB 2
+    MPI
+    RET 1

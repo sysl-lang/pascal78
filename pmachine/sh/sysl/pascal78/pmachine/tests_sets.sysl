@@ -1,0 +1,90 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The set opcodes and the byte-string comparisons (`docs/pcode.md` §§ 1, 6): elements 0..255 and the
+// traps past them, stored sets of fewer bytes, and comparisons as unsigned bytes.
+
+@test
+set_singletons_and_ranges()
+    assert_eq(top_set("LDCB 0 | SGS"), "0")
+    assert_eq(top_set("LDCB 255 | SGS"), "255")
+    assert_eq(shows("LDCI 256 | SGS"), "!SETRANGE")
+    assert_eq(shows("LDCI -1 | SGS"), "!SETRANGE")
+    assert_eq(top_set("LDCB 3 | LDCB 5 | SRS"), "3 4 5")
+    assert_eq(top_set("LDCB 7 | LDCB 7 | SRS"), "7")
+    assert_eq(top_set("LDCB 5 | LDCB 3 | SRS"), "")
+    assert_eq(top_set("LDCB 254 | LDCB 255 | SRS"), "254 255")
+    assert_eq(shows("LDCB 250 | LDCI 256 | SRS"), "!SETRANGE")
+    assert_eq(shows("LDCI -1 | LDCB 2 | SRS"), "!SETRANGE")
+    // An empty range is no element, so it is not out of range.
+    assert_eq(top_set("LDCI 300 | LDCI 299 | SRS"), "")
+
+@test
+set_membership_is_false_outside_the_range()
+    val s = "LDCB 1 | LDCB 3 | SRS | LDCB 200 | SGS | UNI"
+
+    assert_eq(top(s"LDCB 2 | $s | INN"), 1)
+    assert_eq(top(s"LDCB 200 | $s | INN"), 1)
+    assert_eq(top(s"LDCB 4 | $s | INN"), 0)
+    assert_eq(top(s"LDCI -1 | $s | INN"), 0)
+    assert_eq(top(s"LDCI 256 | $s | INN"), 0)
+    assert_eq(top(s"LDCI 457 | $s | INN"), 0)
+
+@test
+set_union_intersection_difference()
+    val a = "LDCB 1 | LDCB 5 | SRS"
+    val b = "LDCB 4 | LDCB 8 | SRS"
+
+    assert_eq(top_set(s"$a | $b | UNI"), "1 2 3 4 5 6 7 8")
+    assert_eq(top_set(s"$a | $b | INT"), "4 5")
+    assert_eq(top_set(s"$a | $b | DIF"), "1 2 3")
+    assert_eq(top_set(s"$b | $a | DIF"), "6 7 8")
+
+@test
+set_comparisons()
+    val ops = ["EQUS", "NEQS", "LEQS", "GEQS"]
+    val small = "LDCB 2 | LDCB 3 | SRS"
+    val big = "LDCB 1 | LDCB 4 | SRS"
+    val other = "LDCB 9 | SGS"
+    // The pairs and the four answers in the order above.
+    val pairs = [(small, big, "0110"), (big, small, "0101"), (small, small, "1011"), (small, other, "0100"),
+        ("LDCB 1 | LDCB 0 | SRS", small, "0110")]
+
+    for (a, b, want) in pairs
+        var got = ""
+
+        for op in ops do got = got + s"${top(s"$a | $b | $op")}"
+
+        assert_eq(s"$a / $b: $got", s"$a / $b: $want")
+
+@test
+set_stored_sets_of_fewer_bytes()
+    // set of 0..15 in 2 bytes: stored, then loaded back with its other bytes zero.
+    assert_eq(top_set("LLA 8 | LDCB 0 | LDCB 15 | SRS | STS 2 | LLA 8 | LDS 2"), "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15")
+    assert_eq(top("LLA 8 | LDCB 9 | SGS | STS 2 | LDL 8"), 0x0200)
+    assert_eq(top("LLA 8 | LDCB 9 | SGS | STS 2 | LDL 10"), 0)
+    assert_eq(shows("LLA 8 | LDCB 16 | SGS | STS 2"), "!SETRANGE")
+    assert_eq(top_set("LLA 8 | LDCB 255 | SGS | STS 32 | LLA 8 | LDS 32"), "255")
+    // LDS reads only its bytes.
+    assert_eq(top_set("LDCI -1 | STL 8 | LDCI -1 | STL 10 | LLA 8 | LDS 1"), "0 1 2 3 4 5 6 7")
+    assert_eq(shows("LLA 8 | LDS 0"), "!OPCODE")
+    assert_eq(shows("LLA 8 | LDS 33"), "!OPCODE")
+    assert_eq(shows("LLA 8 | LDCB 1 | SGS | STS 0"), "!OPCODE")
+
+@test
+set_a_pool_constant_loads_as_a_set()
+    assert_eq(top_set(".const v set 'a' 'e' 'i' 'o' 'u' 250..252 | LCA v | LDS 32"), "97 101 105 111 117 250 251 252")
+
+@test
+str_byte_comparisons_are_unsigned()
+    val ops = ["EQUM", "NEQM", "LESM", "LEQM", "GRTM", "GEQM"]
+    val pool = ".const abc \"ABC\" | .const abd \"ABD\" | .const hi bytes 200 | .const lo bytes 100 | "
+    val pairs = [("abc", "abd", 3, "011100"), ("abd", "abc", 3, "010011"), ("abc", "abd", 2, "100101"),
+        ("abc", "abc", 3, "100101"), ("hi", "lo", 1, "010011")]
+
+    for (a, b, n, want) in pairs
+        var got = ""
+
+        for op in ops do got = got + s"${top(s"${pool}LCA $a | LCA $b | $op $n")}"
+
+        assert_eq(s"$a $b $n: $got", s"$a $b $n: $want")

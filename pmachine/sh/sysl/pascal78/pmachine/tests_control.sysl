@@ -1,0 +1,177 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// Jumps, `case`, calls and returns, the static chain at depth four, variable parameters, recursion,
+// procedure values, non-local `goto`, a second segment, and the heap (`docs/pcode.md` §§ 3, 6).
+
+import pcode.sh.sysl.pascal78.pcode.trap_name
+
+// Writes the top integer in width 4.
+private val W = "LDCB 4 | CSP WRI"
+
+@test
+ctl_jumps_loop_and_branch()
+    // sum := 0; i := 10; repeat sum := sum + i; i := i - 1 until i = 0
+    val body = "LDCB 10 | STL 10 | top: | LDL 8 | LDL 10 | ADI | STL 8 | LDL 10 | DECI 1 | DUP | STL 10 | LDCB 0 | EQUI | FJP top | LDL 8"
+
+    assert_eq(top(body), 55)
+    assert_eq(top("LDCB 1 | UJP skip | LDCB 2 | skip: | LDCB 3"), 3)
+    assert_eq(word(ran("LDCB 1 | UJP skip | LDCB 2 | skip: | LDCB 3"), 1), 1)
+    assert_eq(top("LDCB 0 | FJP yes | LDCB 9 | UJP done | yes: | LDCB 7 | done:"), 7)
+    assert_eq(top("LDCB 1 | FJP yes | LDCB 9 | UJP done | yes: | LDCB 7 | done:"), 9)
+
+// `case v of -1: 10; 0: 20; 2: 40 end`, 1 being a gap.
+private xjp(v: string) -> string = shows(s"LDCI $v | XJP -1 2 m1 z gap two | m1: | LDCB 10 | UJP out | z: | LDCB 20 | UJP out | gap: | TRP CASE | two: | LDCB 40 | out: | $W")
+
+@test
+ctl_xjp_jumps_by_the_table()
+    assert_eq(xjp("-1"), "  10")
+    assert_eq(xjp("0"), "  20")
+    assert_eq(xjp("2"), "  40")
+    assert_eq(xjp("1"), "!CASE")
+    assert_eq(xjp("3"), "!CASE")
+    assert_eq(xjp("-2"), "!CASE")
+    assert_eq(xjp("-32768"), "!CASE")
+    // lo above hi is no instruction.
+    assert_eq(shows("LDCB 0 | .byte 0x72 0x02 0x00 0x01 0x00"), "!OPCODE")
+
+// main (1) → a (2) → b (3) → c (4): c reads and writes each enclosing frame through the static chain,
+// then calls d, its sibling at level 4, and e, at level 3, whose static links are not c's MP.
+private val CHAIN = s".proc main 1 0 2 | LDCI 1 | STL 8 | CALL a | LDL 8 | $W | RET 0" +
+    s" | .proc a 2 0 2 | LDCI 10 | STL 8 | CALL b | LDL 8 | $W | RET 0" +
+    s" | .proc b 3 0 2 | LDCI 100 | STL 8 | CALL c | LDL 8 | $W | RET 0" +
+    s" | .proc c 4 0 0 | LDI 1 8 | $W | LDI 2 8 | $W | LDI 3 8 | $W | LDG 8 | $W" +
+    " | LDCI 200 | STI 1 8 | LDCI 20 | STI 2 8 | LDCI 2 | STI 3 8 | LIA 2 8 | LDCI 21 | STO | CALL d | CALL e | RET 0" +
+    s" | .proc d 4 0 0 | LDI 1 8 | $W | RET 0" +
+    s" | .proc e 3 0 0 | LDI 1 8 | $W | RET 0"
+
+@test
+ctl_the_static_chain_reaches_every_level()
+    assert_eq(shown(ran_src(CHAIN.replace_all("\n", ""), "")), " 100  10   1   1 200  21 200  21   2")
+
+// swap(var x, var y: integer): the arguments are addresses; y, pushed last, sits lower.
+private val SWAP = s".proc main 1 0 4 | LDCI 1 | STL 8 | LDCI 2 | STL 10 | LLA 8 | LLA 10 | CALL swap | LDL 8 | $W | LDL 10 | $W | RET 0" +
+    " | .proc swap 2 4 2 | LDL 12 | IND 0 | STL 8 | LDL 12 | LDL 10 | IND 0 | STO | LDL 10 | LDL 8 | STO | RET 0"
+
+@test
+ctl_var_parameters_are_addresses()
+    assert_eq(shown(ran_src(SWAP.replace_all("\n", ""), "")), "   2   1")
+
+// fact(n) by recursion, its result returned with RET 1; a marker below the call stays.
+private fact(n: int) -> Run = ran_src(s".proc main 1 0 0 | LDCI 999 | LDCI $n | CALL fact | RET 0" +
+    " | .proc fact 2 2 0 | LDL 8 | LDCB 1 | LEQI | FJP rec | LDCB 1 | RET 1 | rec: | LDL 8 | LDL 8 | DECI 1 | CALL fact | MPI | RET 1", "")
+
+@test
+ctl_recursion_returns_results_through_ret()
+    assert_eq(word(fact(7), 0), 5040)
+    assert_eq(word(fact(7), 1), 999)
+    assert_eq(word(fact(1), 0), 1)
+    assert_eq(shown(fact(8)), "!OVERFLOW")
+
+@test
+ctl_a_function_returns_a_real()
+    val r = ran_src(".proc main 1 0 0 | LDCI 7 | CALL half | RET 0 | .proc half 2 2 0 | LDL 8 | FLT | LDCR 2.0 | DVR | RET 2", "")
+
+    assert_eq(real_at(r, 0).bits(), 0x40600000)
+    assert_eq(word(r, 2), 0)
+
+@test
+ctl_endless_recursion_traps_stack()
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CALL p | RET 0 | .proc p 2 0 100 | CALL p | RET 0", "")), "!STACK")
+
+// outer (2) passes inner (3), which reads outer's local, to apply (2), which calls it with 5.
+private val PROCVAL = ".proc main 1 0 0 | CALL outer | RET 0" +
+    " | .proc outer 2 0 2 | LDCI 42 | STL 8 | LPA inner | CALL apply | RET 0" +
+    " | .proc apply 2 4 0 | LDCB 5 | LDL 10 | LDL 8 | CALLF | RET 0" +
+    s" | .proc inner 3 2 0 | LDI 1 8 | $W | LDL 8 | $W | RET 0"
+
+@test
+ctl_procedure_values_keep_their_static_link()
+    assert_eq(shown(ran_src(PROCVAL.replace_all("\n", ""), "")), "  42   5")
+    // The value itself: the static link, under SEG × 256 + PROC.
+    val v = ran_src(".proc main 1 0 0 | LLA 0 | LPA p | RET 0 | .proc p 2 0 0 | RET 0", "")
+
+    assert_eq(word(v, 0), 2)
+    assert_eq(word(v, 1), word(v, 2))
+    assert_eq(word(ran_src(".segment A | .proc main 1 0 0 | RET 0 | .segment B | .proc y 2 0 0 | RET 0 | .proc main 1 0 0 | LXPA B 1 | RET 0 | .entry main", ""), 0), 0x0101)
+
+// main → p → q; q jumps to `back` in main (two links up), abandoning both frames, and main's local
+// is still its own.
+private val GOTO = s".proc main 1 0 2 | LDCI 7 | STL 8 | LDCI 1234 | CALL p | LDCB 0 | $W | back: | LDL 8 | $W | RET 0" +
+    s" | .proc p 2 0 2 | LDCI 8 | STL 8 | CALL q | LDCB 1 | $W | RET 0" +
+    " | .proc q 3 0 0 | LDCB 9 | LDCB 9 | LJP 2 back | RET 0"
+
+@test
+ctl_ljp_unwinds_to_an_enclosing_frame()
+    val r = ran_src(GOTO.replace_all("\n", ""), "")
+
+    assert_eq(shown(r), "   7")
+    // The evaluation stack of main is empty again: the marker main pushed before the call is gone.
+    assert_eq(shown(ran_src(".proc main 1 0 2 | LDCI 1234 | CALL p | back: | LDCB 5 | RET 0 | .proc p 2 0 0 | LDCB 9 | LJP 1 back | RET 0", "")), "")
+    assert_eq(word(ran_src(".proc main 1 0 2 | LDCI 1234 | CALL p | back: | LDCB 5 | RET 0 | .proc p 2 0 0 | LDCB 9 | LJP 1 back | RET 0", ""), 0), 5)
+    assert_eq(shown(ran_src(".proc main 1 0 0 | .byte 0x73 0x00 0x00 0x00 | RET 0", "")), "!OPCODE")
+
+// Segment OTHER's procedures call back into MAIN and read the globals and their own pool.
+private val SEGS = ".segment MAIN | .entry main | .const m \"M\" | .proc main 1 0 2 | LDCI 77 | STL 8 | CXP OTHER f | LCA m | LDCB 1 | LDCB 1 | CSP WRS | RET 0" +
+    s" | .proc g 2 0 0 | LDG 8 | $W | RET 0" +
+    s" | .segment OTHER | .const o \"O\" | .proc f 2 0 0 | LCA o | LDCB 1 | LDCB 1 | CSP WRS | CXP MAIN g | LDCB 3 | LDCB 4 | CALL h | $W | RET 0" +
+    " | .proc h 2 4 0 | LDL 10 | LDL 8 | ADI | RET 1"
+
+@test
+ctl_segments_call_each_other()
+    assert_eq(shown(ran_src(SEGS.replace_all("\n", ""), "")), "O  77   7M")
+
+@test
+ctl_bad_calls_trap_call()
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CALL 9 | RET 0", "")), "!CALL")
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CALL 0 | RET 0", "")), "!CALL")
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CXP 5 1 | RET 0", "")), "!CALL")
+    // A level-3 procedure called from level 1, and the program block called again.
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CALL p | RET 0 | .proc p 3 0 0 | RET 0", "")), "!CALL")
+    assert_eq(shown(ran_src(".proc main 1 0 0 | CALL main | RET 0", "")), "!CALL")
+    assert_eq(shown(ran_src(".proc main 1 0 0 | LDCN | LDCI 1 | CALLF | RET 0", "")), "!CALL")
+    assert_eq(shown(ran_src(".proc main 1 0 0 | LPA 7 | RET 0", "")), "!CALL")
+
+@test
+ctl_traps_report_where_they_happened()
+    val r = ran_src(".proc main 1 0 0 | CALL p | RET 0 | .proc p 2 0 0 | NOP | LDCI 1 | CHK 2 3 | RET 0", "")
+
+    assert_eq(s"${r.trap().unwrap()}", "p-machine trap: RANGE at segment 0 proc 2 pc 0x0008 op 0x1E")
+    assert_eq(s"${ran("TRP 99").trap().unwrap()}", "p-machine trap: TRAP99 at segment 0 proc 1 pc 0x0000 op 0x89")
+    assert_eq(shows("TRP 7"), "!CASE")
+    assert_eq(trap_name(18), "DISPOSE")
+    assert_eq(shows(".byte 0xFF"), "!OPCODE")
+    assert_eq(s"${ran(".byte 0x11").trap().unwrap()}", "p-machine trap: OPCODE at segment 0 proc 1 pc 0x0000 op 0x11")
+    assert_eq(shows("CSP 13"), "!SERVICE")
+    assert_eq(shows("CSP 99"), "!SERVICE")
+    // Running off the end of the code.
+    assert_eq(shown(ran_src(".proc main 1 0 0 | NOP", "")), "!OPCODE")
+
+@test
+hea_new_gives_zeroed_distinct_blocks()
+    // p := new (4 bytes); p^ := 5; q := new; q^ is 0 and q <> p.
+    val body = "LLA 8 | NEW 4 | LDL 8 | LDCB 5 | STO | LLA 10 | NEW 4 | LDL 10 | IND 0 | LDL 8 | LDL 10 | NEQI | LDL 8 | IND 0"
+    val r = ran(body)
+
+    assert_eq(word(r, 0), 5)
+    assert_eq(word(r, 1), 1)
+    assert_eq(word(r, 2), 0)
+    assert(top("LLA 8 | NEW 1 | LDL 8") != 0)
+    assert_eq(shows("LLA 8 | NEW 0"), "!OPCODE")
+
+@test
+hea_dispose_frees_and_nils()
+    assert_eq(top("LLA 8 | NEW 6 | LLA 8 | DSP 6 | LDL 8"), 0)
+    // A freed block is reused: the same address comes back, zeroed again.
+    assert_eq(top("LLA 8 | NEW 6 | LLA 10 | NEW 6 | LDL 8 | STL 12 | LDL 8 | LDCB 9 | STO | LLA 8 | DSP 6 | LLA 8 | NEW 6 | LDL 8 | LDL 12 | SBI"), 0)
+    assert_eq(top("LLA 8 | NEW 6 | LLA 10 | NEW 6 | LDL 8 | LDCB 9 | STO | LLA 8 | DSP 6 | LLA 8 | NEW 6 | LDL 8 | IND 0"), 0)
+    assert_eq(shows("LLA 8 | DSP 2"), "!NIL")
+    assert_eq(shows("LLA 8 | NEW 2 | LDL 8 | STL 10 | LLA 8 | DSP 2 | LLA 10 | DSP 2"), "!DISPOSE")
+    assert_eq(shows("LLA 8 | NEW 2 | LLA 8 | DSP 4"), "!DISPOSE")
+    assert_eq(shows("LLA 8 | LLA 8 | STO | LLA 8 | DSP 2"), "!DISPOSE")
+
+@test
+hea_a_full_heap_traps()
+    assert_eq(shows("loop: | LLA 8 | NEW 30000 | UJP loop"), "!HEAP")
+    // Freeing the top block lowers NP, so allocation can go on for ever.
+    assert_eq(shows("LDCI 1000 | STL 10 | loop: | LLA 8 | NEW 30000 | LLA 8 | DSP 30000 | LDL 10 | DECI 1 | DUP | STL 10 | FJP done | UJP loop | done:"), "")

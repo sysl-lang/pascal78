@@ -1,0 +1,151 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The real opcodes and services (`docs/pcode.md` §§ 6, 7, 9), checked by their binary32 bits against
+// known values: IEEE's results, the traps on an infinity or a NaN, the conversions at the integer
+// range's edges, and the two written forms.
+
+// The bits of the real `body` leaves.
+private bits(body: string) -> u32 = top_real(body).bits()
+
+@test
+rea_constants_are_their_bits()
+    assert_eq(bits("LDCR 1.5"), 0x3FC00000)
+    assert_eq(bits("LDCR 0x3F800000"), 0x3F800000)
+    assert_eq(bits("LDCR 0.1"), 0x3DCCCCCD)
+    assert_eq(bits("LDCR -0.0"), 0x80000000)
+
+@test
+rea_arithmetic_is_ieee_binary32()
+    assert_eq(bits("LDCR 1.5 | LDCR 2.25 | ADR"), 0x40700000)
+    assert_eq(bits("LDCR 1.5 | LDCR 2.25 | SBR"), 0xBF400000)
+    assert_eq(bits("LDCR 1.5 | LDCR 2.25 | MPR"), 0x40580000)
+    assert_eq(bits("LDCR 1.0 | LDCR 3.0 | DVR"), 0x3EAAAAAB)
+    assert_eq(bits("LDCR 0.1 | LDCR 0.2 | ADR"), 0x3E99999A)
+    assert_eq(bits("LDCR -3.0 | SQR"), 0x41100000)
+    // Ties to even: 1 + 2⁻²⁴ is half way between 1 and the next binary32 up.
+    assert_eq(bits("LDCR 1.0 | LDCR 0x33800000 | ADR"), 0x3F800000)
+    assert_eq(bits("LDCR 0x3F800001 | LDCR 0x33800000 | ADR"), 0x3F800002)
+
+@test
+rea_underflow_is_silent_and_subnormal()
+    // 2⁻¹²⁶ / 4 = 2⁻¹²⁸, a subnormal; 2⁻¹⁴⁹ / 2 rounds to even, zero.
+    assert_eq(bits("LDCR 0x00800000 | LDCR 4.0 | DVR"), 0x00200000)
+    assert_eq(bits("LDCR 0x00000001 | LDCR 2.0 | DVR"), 0x00000000)
+    assert_eq(bits("LDCR 0x00000003 | LDCR 2.0 | DVR"), 0x00000002)
+    assert_eq(bits("LDCR 1e-30 | LDCR 1e-30 | MPR"), 0x00000000)
+
+@test
+rea_an_infinite_result_traps()
+    assert_eq(shows("LDCR 3e38 | LDCR 10.0 | MPR"), "!REALOVERFLOW")
+    assert_eq(shows("LDCR 3e38 | LDCR 3e38 | ADR"), "!REALOVERFLOW")
+    assert_eq(shows("LDCR -3e38 | LDCR 3e38 | SBR"), "!REALOVERFLOW")
+    assert_eq(shows("LDCR 2e19 | SQR"), "!REALOVERFLOW")
+    assert_eq(shows("LDCR 1e30 | LDCR 1e-30 | DVR"), "!REALOVERFLOW")
+    assert_eq(shows("LDCR 1.0 | LDCR 0.0 | DVR"), "!DIVZERO")
+    assert_eq(shows("LDCR 0.0 | LDCR -0.0 | DVR"), "!DIVZERO")
+    // An infinity loaded by LDCR is not trapped until an operation makes one.
+    assert_eq(shows("LDCR 0x7F800000 | LDCR 1.0 | ADR"), "!REALOVERFLOW")
+
+@test
+rea_sign_operations_touch_only_the_sign()
+    assert_eq(bits("LDCR 1.5 | NGR"), 0xBFC00000)
+    assert_eq(bits("LDCR 0.0 | NGR"), 0x80000000)
+    assert_eq(bits("LDCR -2.0 | ABR"), 0x40000000)
+    assert_eq(bits("LDCR -0.0 | ABR"), 0x00000000)
+
+@test
+rea_integers_convert_exactly()
+    assert_eq(bits("LDCI -32768 | FLT"), 0xC7000000)
+    assert_eq(bits("LDCI 32767 | FLT"), 0x46FFFE00)
+    assert_eq(bits("LDCI 0 | FLT"), 0x00000000)
+
+    val r = ran("LDCI 3 | LDCR 0.5 | FLO")
+
+    assert_eq(real_at(r, 0).bits(), 0x3F000000)
+    assert_eq(real_at(r, 4).bits(), 0x40400000)
+
+@test
+rea_trunc_and_round_at_the_edges()
+    assert_eq(top("LDCR 2.7 | TNC"), 2)
+    assert_eq(top("LDCR -2.7 | TNC"), -2)
+    assert_eq(top("LDCR 32767.9 | TNC"), 32767)
+    assert_eq(top("LDCR -32768.9 | TNC"), -32768)
+    assert_eq(shows("LDCR 32768.0 | TNC"), "!CONVERT")
+    assert_eq(shows("LDCR -32769.0 | TNC"), "!CONVERT")
+    assert_eq(shows("LDCR 1e10 | TNC"), "!CONVERT")
+    assert_eq(top("LDCR 2.5 | RND"), 3)
+    assert_eq(top("LDCR -2.5 | RND"), -3)
+    assert_eq(top("LDCR 1.5 | RND"), 2)
+    assert_eq(top("LDCR 2.4999998 | RND"), 2)
+    // The largest binary32 under ½: adding ½ first would round it up to 1.
+    assert_eq(top("LDCR 0x3EFFFFFF | RND"), 0)
+    assert_eq(top("LDCR 32767.4 | RND"), 32767)
+    assert_eq(shows("LDCR 32767.5 | RND"), "!CONVERT")
+    assert_eq(top("LDCR -32768.4 | RND"), -32768)
+    assert_eq(shows("LDCR -32768.5 | RND"), "!CONVERT")
+
+@test
+rea_comparisons_treat_signed_zeros_as_equal()
+    val ops = ["EQUR", "NEQR", "LESR", "LEQR", "GRTR", "GEQR"]
+    val pairs = [("-1.5", "1.5", "011100"), ("2.0", "1.0", "010011"), ("0.0", "-0.0", "100101"), ("1e-45", "0.0", "010011")]
+
+    for (a, b, want) in pairs
+        var got = ""
+
+        for op in ops do got = got + s"${top(s"LDCR $a | LDCR $b | $op")}"
+
+        assert_eq(s"$a $b $got", s"$a $b $want")
+
+// What `CSP WRR` writes for the real with bits or text `r` in width `w`.
+private wrr(r: string, w: int) -> string = shows(s"LDCR $r | LDCI $w | CSP WRR")
+
+@test
+rea_floating_form_is_the_exact_value_rounded()
+    assert_eq(wrr("0.0", 13), " 0.000000E+00")
+    assert_eq(wrr("-0.0", 13), " 0.000000E+00")
+    assert_eq(wrr("1234.5678", 13), " 1.234568E+03")
+    assert_eq(wrr("-1.5", 13), "-1.500000E+00")
+    assert_eq(wrr("0.1", 20), " 1.0000000149012E-01")
+    assert_eq(wrr("1.5", 8), " 1.5E+00")
+    assert_eq(wrr("1.5", 1), " 1.5E+00")
+    // 1.25 to two significant digits is a tie, which goes to even.
+    assert_eq(wrr("1.25", 8), " 1.2E+00")
+    assert_eq(wrr("1.75", 8), " 1.8E+00")
+    // Rounding carries into the exponent.
+    assert_eq(wrr("9.96", 8), " 1.0E+01")
+    assert_eq(wrr("0x00000001", 13), " 1.401298E-45")
+    assert_eq(wrr("0x7F7FFFFF", 13), " 3.402823E+38")
+
+// What `CSP WRF` writes for `r` in width `w` with `d` places.
+private wrf(r: string, w: int, d: int) -> string = shows(s"LDCR $r | LDCI $w | LDCI $d | CSP WRF")
+
+@test
+rea_fixed_form_is_the_exact_value_rounded()
+    assert_eq(wrf("3.14159", 8, 2), "    3.14")
+    assert_eq(wrf("3.14159", 1, 3), "3.142")
+    assert_eq(wrf("-0.001", 0, 2), "-0.00")
+    assert_eq(wrf("-0.0", 0, 2), "0.00")
+    assert_eq(wrf("0.125", 0, 2), "0.12")
+    assert_eq(wrf("0.375", 0, 2), "0.38")
+    assert_eq(wrf("1e10", 0, 1), "10000000000.0")
+    assert_eq(wrf("0.1", 0, 12), "0.100000001490")
+    assert_eq(wrf("2.5", 0, 0), "!RANGE")
+
+@test
+rea_functions()
+    assert_eq(bits("LDCR 2.0 | CSP SQT"), 0x3FB504F3)
+    assert_eq(bits("LDCR 0.0 | CSP SQT"), 0x00000000)
+    assert_eq(bits("LDCR -0.0 | CSP SQT"), 0x80000000)
+    assert_eq(shows("LDCR -1.0 | CSP SQT"), "!REALDOMAIN")
+    assert_eq(bits("LDCR 0.0 | CSP SIN"), 0x00000000)
+    assert_eq(bits("LDCR 0.0 | CSP COS"), 0x3F800000)
+    assert_eq(bits("LDCR 0.0 | CSP EXP"), 0x3F800000)
+    assert_eq(bits("LDCR 1.0 | CSP EXP"), 0x402DF854)
+    assert_eq(shows("LDCR 100.0 | CSP EXP"), "!REALOVERFLOW")
+    assert_eq(bits("LDCR -200.0 | CSP EXP"), 0x00000000)
+    assert_eq(bits("LDCR 1.0 | CSP LN"), 0x00000000)
+    assert_eq(shows("LDCR 0.0 | CSP LN"), "!REALDOMAIN")
+    assert_eq(shows("LDCR -1.0 | CSP LN"), "!REALDOMAIN")
+    assert_eq(bits("LDCR 0.0 | CSP ATN"), 0x00000000)
+    assert_eq(bits("LDCR 1.0 | CSP ATN"), 0x3F490FDB)

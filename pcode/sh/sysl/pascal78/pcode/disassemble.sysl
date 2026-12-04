@@ -1,0 +1,199 @@
+module sh.sysl.pascal78.pcode
+
+// The disassembler: a code file to the assembler's text. For a file the assembler wrote — every big
+// operand in its short form, the procedures laid out in their numeric order — assembling the text
+// gives the same bytes back. Procedures are named `p1`, `p2`…, jump targets `L` and the offset in hex,
+// and each pool is one `.const pool bytes …` entry that `LCA` operands index.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+// The operand bytes at `code[at]` decoded as a big operand: its value and its length.
+read_big(code: []const u8, at: usize) -> Option[(int, usize)]
+    if at >= code.len then return None
+    if code[at] < 0x80 then return Some((int(code[at]), 1))
+    if at + 1 >= code.len then return None
+
+    Some(((int(code[at] & 0x7F) << 8) | int(code[at + 1]), 2))
+
+private word_at(code: []const u8, at: usize) -> int = int(code[at]) | (int(code[at + 1]) << 8)
+
+private signed_at(code: []const u8, at: usize) -> int = int(i16.wrap(u16(word_at(code, at))))
+
+// The length of the instruction at `at`, or none where it runs past the code, its big operand is not
+// in its short form, or the byte is no opcode.
+inst_length(code: []const u8, at: usize) -> Option[usize]
+    val info = op_info(code[at]) match
+        Some(o) -> o
+        None -> return None
+
+    var n: usize = 1
+
+    info.form match
+        Plain -> ()
+        Byte -> n = 2
+        Big | ByteBig ->
+            val first: usize = if info.form == Form.ByteBig then 2 else 1
+            val (v, len) = read_big(code, at + first)?
+
+            if len == 2 && v < 0x80 then return None
+
+            n = first + len
+        Word | Jump -> n = 3
+        Real -> n = 5
+        ByteByte -> n = 3
+        WordWord -> n = 5
+        ByteWord -> n = 4
+        Case ->
+            if at + 5 > code.len then return None
+
+            val lo = signed_at(code, at + 1)
+            val hi = signed_at(code, at + 3)
+
+            if hi < lo then return None
+
+            n = 5 + 2 * usize(hi - lo + 1)
+
+    if at + n > code.len then None else Some(n)
+end inst_length
+
+// The jump targets of the instruction at `at` of length `n`.
+private targets(code: []const u8, at: usize, n: usize, into: *Buf[int])
+    val op = code[at]
+    val end = int(at + n)
+
+    if op == UJP || op == FJP then into.push(end + signed_at(code, at + 1))
+    if op == LJP then into.push(word_at(code, at + 2))
+
+    if op == XJP
+        var k = at + 5
+
+        while k < at + n
+            into.push(end + signed_at(code, k))
+            k += 2
+
+private label(at: int) -> string = f"L${at}%04X"
+
+// The text for a jump to `to`: its label where `to` starts an instruction, else `@to`.
+private jump_text(to: int, starts: []const bool) -> string
+    if to >= 0 && usize(to) < starts.len && starts[usize(to)] then label(to) else s"@$to"
+
+// One segment's text.
+private segment_text(f: CodeFile, si: usize, out: *StrBuilder)
+    val s = f.segments[si]
+    val code = s.code.view()
+    var starts: Buf[bool] = buf()
+    var lens: Buf[usize] = buf()
+    var jumps: Buf[int] = buf()
+    var is_target: Buf[bool] = buf()
+
+    for _ in 0..<code.len + 1
+        starts.push(false)
+        is_target.push(false)
+        lens.push(0)
+
+    // Walk from each procedure's entry so that bytes between procedures stay raw.
+    var proc_at: Buf[int] = buf()
+
+    for _ in 0..<code.len + 1 do proc_at.push(0)
+
+    for i in 0..<s.procs.len() do proc_at[usize(s.procs[i].entry)] = int(i) + 1
+
+    var at: usize = 0
+
+    while at < code.len
+        inst_length(code, at) match
+            Some(n) ->
+                starts[at] = true
+                lens[at] = n
+                targets(code, at, n, &jumps)
+                at += n
+            None -> at += 1
+
+    for j in jumps
+        if j >= 0 && usize(j) < starts.len() then is_target[usize(j)] = true
+
+    out.push(s".segment ${s.name}\n")
+
+    if usize(f.entry_seg) == si then out.push(s".entry p${f.entry_proc}\n")
+    if s.pool.len() > 0 then out.push(s".const pool bytes ${s.pool.join(" ")}\n")
+
+    at = 0
+
+    while at < code.len
+        if proc_at[at] > 0
+            val p = s.procs[usize(proc_at[at] - 1)]
+
+            out.push(s".proc p${proc_at[at]} ${p.level} ${p.params} ${p.locals}\n")
+
+        if is_target[at] && starts[at] then out.push(s"${label(int(at))}:\n")
+
+        if !starts[at]
+            out.push(f"    .byte 0x${code[at]}%02X\n")
+            at += 1
+            continue
+
+        out.push(s"    ${inst_text(f, si, code, at, lens[at], starts.view())}\n")
+        at += lens[at]
+end segment_text
+
+// The text of the instruction at `at`, `n` bytes long.
+private inst_text(f: CodeFile, si: usize, code: []const u8, at: usize, n: usize, starts: []const bool) -> string
+    val info = op_info(code[at]).unwrap()
+    val end = int(at + n)
+
+    info.form match
+        Plain -> info.name
+        Byte ->
+            val v = code[at + 1]
+
+            if (info.code == CALL || info.code == LPA) && v > 0 && usize(v) <= f.segments[si].procs.len() then return s"${info.name} p$v"
+            if info.code == CSP && usize(v) < SERVICES.len && SERVICES[usize(v)] != "" then return s"CSP ${SERVICES[usize(v)]}"
+            if info.code == TRP && usize(v) < TRAPS.len && TRAPS[usize(v)] != "" then return s"TRP ${TRAPS[usize(v)]}"
+
+            s"${info.name} $v"
+        Big ->
+            val (v, _) = read_big(code, at + 1).unwrap()
+
+            if info.code == LCA && v < int(f.segments[si].pool.len()) then return s"LCA pool+$v"
+
+            s"${info.name} $v"
+        Word -> s"${info.name} ${signed_at(code, at + 1)}"
+        Real -> f"${info.name} 0x${word_at(code, at + 3)}%04X${word_at(code, at + 1)}%04X"
+        Jump -> s"${info.name} ${jump_text(end + signed_at(code, at + 1), starts)}"
+        ByteBig ->
+            val (v, _) = read_big(code, at + 2).unwrap()
+
+            s"${info.name} ${code[at + 1]} $v"
+        ByteByte ->
+            val sg = usize(code[at + 1])
+            val p = code[at + 2]
+
+            if sg >= f.segments.len() then return s"${info.name} $sg $p"
+
+            val known = p > 0 && usize(p) <= f.segments[sg].procs.len()
+
+            s"${info.name} ${f.segments[sg].name} ${if known then s"p$p" else s"$p"}"
+        WordWord -> s"${info.name} ${signed_at(code, at + 1)} ${signed_at(code, at + 3)}"
+        ByteWord -> s"${info.name} ${code[at + 1]} ${jump_text(word_at(code, at + 2), starts)}"
+        Case ->
+            var t = str_builder()
+
+            t.push(s"XJP ${signed_at(code, at + 1)} ${signed_at(code, at + 3)}")
+
+            var k = at + 5
+
+            while k < at + n
+                t.push(s" ${jump_text(end + signed_at(code, k), starts)}")
+                k += 2
+
+            t.finish()
+end inst_text
+
+// The assembler text of `f`.
+disassemble(f: CodeFile) -> string
+    var out = str_builder()
+
+    for i in 0..<f.segments.len() do segment_text(f, i, &out)
+
+    out.finish()

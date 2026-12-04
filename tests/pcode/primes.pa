@@ -1,0 +1,70 @@
+; The sieve of Eratosthenes over a set of 0..255: the primes below 100.
+; s at 8 (32 bytes), i at 40, j at 42.
+.proc main 1 0 36
+    LLA 8                   ; s := [2..99]
+    LDCB 2
+    LDCB 99
+    SRS
+    STS 32
+    LDCB 2                  ; i := 2
+    STL 40
+outer:                      ; while i * i < 100
+    LDL 40
+    SQI
+    LDCB 100
+    LESI
+    FJP print
+    LDL 40                  ; if i in s
+    LLA 8
+    LDS 32
+    INN
+    FJP next
+    LDL 40                  ; j := i * i
+    SQI
+    STL 42
+inner:                      ; while j < 100
+    LDL 42
+    LDCB 100
+    LESI
+    FJP next
+    LLA 8                   ; s := s - [j]
+    LLA 8
+    LDS 32
+    LDL 42
+    SGS
+    DIF
+    STS 32
+    LDL 42                  ; j := j + i
+    LDL 40
+    ADI
+    STL 42
+    UJP inner
+next:
+    LDL 40
+    INCI 1
+    STL 40
+    UJP outer
+print:                      ; for i := 0 to 99 do if i in s then write(i:3)
+    LDCB 0
+    STL 40
+loop:
+    LDL 40
+    LDCB 100
+    LESI
+    FJP done
+    LDL 40
+    LLA 8
+    LDS 32
+    INN
+    FJP skip
+    LDL 40
+    LDCB 3
+    CSP WRI
+skip:
+    LDL 40
+    INCI 1
+    STL 40
+    UJP loop
+done:
+    CSP WLN
+    RET 0

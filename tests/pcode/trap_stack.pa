@@ -1,0 +1,9 @@
+; Recursion with no end: the call that finds no room for its frame traps. How deep it got is the
+; interpreter's (its data space), so nothing is written.
+.proc main 1 0 0
+    CALL p
+    RET 0
+
+.proc p 2 0 64
+    CALL p
+    RET 0

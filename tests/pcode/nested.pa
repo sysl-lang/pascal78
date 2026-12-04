@@ -1,0 +1,68 @@
+; The static chain at depth four: main (1) -> a (2) -> b (3) -> c (4). c reads and writes every
+; enclosing frame's local, then calls d, its sibling at level 4, and e, at level 3 inside a, whose
+; static links are not c's frame.
+.proc main 1 0 2            ; g at 8
+    LDCI 1
+    STL 8
+    CALL a
+    LDL 8
+    LDCB 4
+    CSP WRI
+    CSP WLN
+    RET 0
+
+.proc a 2 0 2               ; x at 8
+    LDCI 10
+    STL 8
+    CALL b
+    LDL 8
+    LDCB 4
+    CSP WRI
+    RET 0
+
+.proc b 3 0 2               ; y at 8
+    LDCI 100
+    STL 8
+    CALL c
+    LDL 8
+    LDCB 4
+    CSP WRI
+    RET 0
+
+.proc c 4 0 0
+    LDI 1 8                 ; y
+    LDCB 4
+    CSP WRI
+    LDI 2 8                 ; x
+    LDCB 4
+    CSP WRI
+    LDI 3 8                 ; g
+    LDCB 4
+    CSP WRI
+    LDG 8                   ; g again
+    LDCB 4
+    CSP WRI
+    LDCI 200                ; y := 200
+    STI 1 8
+    LDCI 20                 ; x := 20
+    STI 2 8
+    LDCI 2                  ; g := 2
+    STI 3 8
+    LIA 2 8                 ; x := 21, through its address
+    LDCI 21
+    STO
+    CALL d
+    CALL e
+    RET 0
+
+.proc d 4 0 0               ; reads b's y
+    LDI 1 8
+    LDCB 4
+    CSP WRI
+    RET 0
+
+.proc e 3 0 0               ; reads a's x
+    LDI 1 8
+    LDCB 4
+    CSP WRI
+    RET 0

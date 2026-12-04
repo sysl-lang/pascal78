@@ -1,0 +1,24 @@
+// The Mac p-machine (`docs/pcode.md`): a code file executed over a 64 KB data space, its console
+// services served from a reader and a writer, every trap reported with its opcode, segment, procedure
+// and offset. Module `sh.sysl.pascal78.pmachine`; the command `p78run` is `bin/p78run.sysl`.
+//
+// Its tests are the opcodes one by one, written as p-code text through `pcode`'s assembler, and the
+// conformance programs under `tests/pcode/`, the oracle Bitty Pascal's interpreter is held to as well.
+
+package {
+  name    = "pmachine"
+  version = "0.1.0"
+  sysl    = "0.14.10"
+}
+
+optimization = "2"
+
+// **`heap`** for the memory and the loaded segments; **`os`** for the command's files.
+requires {
+  heap = true
+  os   = true
+}
+
+dependencies {
+  pcode { workspace = true }
+}

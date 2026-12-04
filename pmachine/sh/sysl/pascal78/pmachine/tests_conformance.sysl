@@ -1,0 +1,44 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The conformance programs under `tests/pcode/`, the oracle every p-machine is held to: each `X.pa`
+// is assembled and run over `X.in` (or no input), and must write exactly `X.out` and end with
+// exactly the trap report in `X.trap`, or halt where there is none.
+
+import sysl.text.from_utf8_lossy
+
+val PROGRAMS = embed_dir("../../../../../tests/pcode")
+
+// The text of `tests/pcode/<name>`, if the file exists.
+private file(name: string) -> Option[string]
+    for f in PROGRAMS
+        if f.path == name then return Some(from_utf8_lossy(f.bytes))
+
+    None
+
+@test
+cnf_every_program_writes_its_output_and_traps_as_written()
+    var ran_any = 0
+
+    for f in PROGRAMS
+        if !f.path.ends_with(".pa") then continue
+
+        val stem = f.path[0..<f.path.bytes.len - 3]
+        val want_out = file(s"$stem.out") match
+            Some(t) -> t
+            None -> panic(s"tests/pcode/$stem.pa has no $stem.out")
+        val want_trap = file(s"$stem.trap").unwrap_or("")
+        val r = run_source(from_utf8_lossy(f.bytes), file(s"$stem.in").unwrap_or("").bytes, 10_000_000) match
+            Ok(r) -> r
+            Err(e) -> panic(s"tests/pcode/$stem.pa: $e")
+        val got_trap = r.outcome match
+            Halted -> ""
+            Trapped(t) -> s"$t\n"
+            Limit -> "the step limit\n"
+
+        assert_eq(s"$stem:\n${r.output}", s"$stem:\n$want_out")
+        assert_eq(s"$stem: $got_trap", s"$stem: $want_trap")
+        ran_any += 1
+
+    assert_eq(ran_any, 18)
+end cnf_every_program_writes_its_output_and_traps_as_written

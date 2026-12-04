@@ -1,0 +1,94 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The variable and memory opcodes (`docs/pcode.md` § 6): locals, globals, the pool, loads and stores
+// through addresses, arrays, the bounds check, and every nil trap.
+
+@test
+mem_locals_store_load_and_address()
+    assert_eq(top("LDCI 1234 | STL 8 | LDL 8"), 1234)
+    assert_eq(top("LLA 8 | LDCI 7 | STO | LDL 8"), 7)
+    assert_eq(top("LLA 8 | LLA 10 | SBI"), -2)
+    // Locals start zeroed.
+    assert_eq(top("LDL 38"), 0)
+
+@test
+mem_the_program_blocks_locals_are_the_globals()
+    assert_eq(top("LDCI 55 | STG 8 | LDL 8"), 55)
+    assert_eq(top("LDCI 56 | STL 12 | LDG 12"), 56)
+    assert_eq(top("LGA 8 | LLA 8 | SBI"), 0)
+
+@test
+mem_lca_points_into_the_pool()
+    val pool = ".const s \"AB\" | .const t bytes 200 | "
+
+    assert_eq(top(s"${pool}LCA s | LDB"), 65)
+    assert_eq(top(s"${pool}LCA s+1 | LDB"), 66)
+    assert_eq(top(s"${pool}LCA t | LDB"), 200)
+    assert_eq(shows(s"${pool}LCA 3"), "!OPCODE")
+
+@test
+mem_ind_reads_at_an_offset()
+    assert_eq(top("LDCI 11 | STL 8 | LDCI 22 | STL 10 | LLA 8 | IND 2"), 22)
+    assert_eq(top("LDCI 11 | STL 8 | LLA 8 | IND 0"), 11)
+
+@test
+mem_bytes_store_their_low_byte()
+    assert_eq(top("LLA 8 | LDCI 0x1234 | STB | LDL 8"), 0x34)
+    assert_eq(top("LDCI 0x1234 | STL 8 | LLA 8 | INCA 1 | LDB"), 0x12)
+
+@test
+mem_ldm_and_stm_keep_the_memory_image()
+    val r = ran("LLA 8 | LDCI 1 | LDCI 2 | STM 2 | LDL 8 | LDL 10 | LLA 8 | LDM 2")
+
+    // LDM puts the bytes back as they were stacked: the top word is the one at the lower address.
+    assert_eq(word(r, 0), 2)
+    assert_eq(word(r, 1), 1)
+    assert_eq(word(r, 2), 1)
+    assert_eq(word(r, 3), 2)
+
+@test
+mem_mov_copies_bytes()
+    assert_eq(top("LDCI 0x0102 | STL 8 | LDCI 0x0304 | STL 10 | LLA 20 | LLA 8 | MOV 4 | LDL 22"), 0x0304)
+    assert_eq(top("LDCI 0x0102 | STL 8 | LDCI 0x0304 | STL 10 | LLA 20 | LLA 8 | MOV 3 | LDL 22"), 0x0004)
+    // Overlapping, as if through a temporary: bytes 02 01 04 03 at 8, three of them moved up one.
+    assert_eq(top("LDCI 0x0102 | STL 8 | LDCI 0x0304 | STL 10 | LLA 9 | LLA 8 | MOV 3 | LDL 10"), 0x0401)
+    assert_eq(top("LDCI 0x0102 | STL 8 | LDCI 0x0304 | STL 10 | LLA 8 | LLA 9 | MOV 3 | LDL 8"), 0x0401)
+
+@test
+mem_ixa_indexes_signed_and_inca_offsets()
+    assert_eq(top("LLA 20 | LDCB 3 | IXA 4 | LLA 20 | SBI"), 12)
+    assert_eq(top("LLA 20 | LDCI -2 | IXA 4 | LLA 20 | SBI"), -8)
+    assert_eq(top("LLA 20 | INCA 200 | LLA 20 | SBI"), 200)
+
+@test
+mem_chk_is_inclusive_and_signed()
+    assert_eq(top("LDCI 1 | CHK 1 10"), 1)
+    assert_eq(top("LDCI 10 | CHK 1 10"), 10)
+    assert_eq(shows("LDCI 0 | CHK 1 10"), "!RANGE")
+    assert_eq(shows("LDCI 11 | CHK 1 10"), "!RANGE")
+    assert_eq(top("LDCI -32768 | CHK -32768 -1"), -32768)
+    assert_eq(shows("LDCI 0 | CHK -32768 -1"), "!RANGE")
+    assert_eq(shows("LDCI 5 | CHK 5 4"), "!RANGE")
+
+@test
+mem_every_access_through_nil_traps()
+    for body in ["LDCN | IND 0", "LDCN | IND 2", "LDCN | LDCB 1 | STO", "LDCN | LDB", "LDCN | LDCB 1 | STB", "LDCN | LDM 1",
+            "LDCN | LDCB 1 | STM 1", "LLA 8 | LDCN | MOV 2", "LDCN | LLA 8 | MOV 2", "LDCN | LDS 2", "LDCN | LDCB 1 | SGS | STS 2",
+            "LDCN | LLA 8 | EQUM 2", "LLA 8 | LDCN | LESM 2", "LDCN | NEW 2", "LDCN | DSP 2", "LDCN | CHKN",
+            "LDCN | LDCB 1 | LDCB 1 | CSP WRS"]
+        assert_eq(s"$body: ${shows(body)}", s"$body: !NIL")
+
+    assert_eq(top("LLA 8 | CHKN | LLA 8 | SBI"), 0)
+
+@test
+mem_an_offset_from_nil_is_not_checked_without_an_access()
+    assert_eq(top("LDCN | INCA 4"), 4)
+    assert_eq(top("LDCN | LDCB 2 | IXA 3"), 6)
+
+@test
+mem_a_big_operand_may_be_long()
+    // LDL 8 written in the two-byte form, and LDL 300 in its only form.
+    assert_eq(top("LDCI 77 | STL 8 | .byte 0x08 0x80 0x08"), 77)
+    assert_eq(top("LLA 300 | LLA 8 | SBI"), 292)
+    assert_eq(top("LDCI 300 | DRP | .byte 0x0A 0x81 0x2C | LLA 8 | SBI"), 292)

@@ -1,0 +1,511 @@
+module sh.sysl.pascal78.pcode
+
+// The p-code assembler: text to a code file. Its syntax is `docs/pcode.md`'s names written one
+// instruction to a line:
+//
+//     ; a comment runs to the end of the line
+//     .segment MAIN              ; starts a segment (one named MAIN is implied before the first)
+//     .entry main                ; the entry procedure, in this segment (default: the first segment's first)
+//     .const hello "Hello"       ; a pool entry: "text", bytes n…, words n…, set e… lo..hi…, real x
+//     .proc main 1 0 4           ; a procedure: name, level, parameter bytes, local bytes
+//     loop:                      ; a label, segment-wide
+//         LCA hello              ; an opcode and its operands
+//         UJP loop
+//     .byte 0xFF 0x00            ; raw code bytes
+//
+// An operand is a number (`12`, `-3`, `0x1F`, `'a'`), or the name the opcode takes: a label for a
+// jump (`@N` is offset N), a procedure for `CALL`/`LPA` (`CXP seg proc`), a pool entry for `LCA`
+// (`name+N`), a service for `CSP`, a reason for `TRP`, a real or `0x` bits for `LDCR`. Procedures are
+// numbered from 1 in the order they appear, and their code is laid out in that order. A big operand
+// is written in its short form whenever it fits.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{parse_f32, parse_int, parse_int_base, parse_long_base}
+
+// Why a source was refused, and on which line (from 1).
+struct AsmError derives Eq
+    line: int
+    message: string
+
+impl Display for AsmError
+    display(self, out: *Writer, fmt: FormatSpec) = out.write(s"line ${self.line}: ${self.message}".bytes)
+
+// One element of a segment's code, in order.
+enum Item
+    // Procedure `index` (from 0) starts here.
+    ProcStart(index: usize)
+    // A label.
+    Label(name: string)
+    // Raw bytes from `.byte`.
+    Raw(bytes: Buf[u8])
+    // An instruction and its operand tokens.
+    Inst(info: OpInfo, args: Buf[string], line: int)
+end Item
+
+// A segment as it is assembled.
+struct SegSrc
+    name: string
+    items: Buf[Item]
+    procs: Buf[Proc]
+    proc_names: Map[string, int]
+    consts: Map[string, int]
+    pool: Buf[u8]
+    labels: Map[string, int]
+
+private seg_src(name: string) -> SegSrc = SegSrc(name, buf(), buf(), map(), map(), buf(), map())
+
+private err[T](line: int, message: string) -> Result[T, AsmError] = Err(AsmError(line, message))
+
+// The tokens of one line, its comment dropped: words, "strings" and 'c' characters, kept as written.
+private tokens(text: string, line: int) -> Result[Buf[string], AsmError]
+    val b = text.bytes
+    var out: Buf[string] = buf()
+    var i: usize = 0
+
+    loop
+        while i < b.len && (b[i] == u8(' ') || b[i] == u8('\t') || b[i] == u8('\r')) do i += 1
+
+        if i >= b.len || b[i] == u8(';') then break
+
+        val start = i
+
+        if b[i] == u8('"')
+            i += 1
+
+            while i < b.len && b[i] != u8('"')
+                if b[i] == u8('\\') then i += 1
+
+                i += 1
+
+            if i >= b.len then return err(line, "a string is not closed")
+
+            i += 1
+        elif b[i] == u8('\'')
+            if i + 2 >= b.len || b[i + 2] != u8('\'') then return err(line, "a character is one byte between quotes")
+
+            i += 3
+        else
+            while i < b.len && b[i] != u8(' ') && b[i] != u8('\t') && b[i] != u8('\r') && b[i] != u8(';') do i += 1
+
+        out.push(text[start..<i])
+
+    Ok(out)
+end tokens
+
+// The bytes a "string" token stands for: `\"`, `\\`, `\n` and `\t` are escapes.
+private unquote(tok: string) -> Buf[u8]
+    val b = tok.bytes
+    var out: Buf[u8] = buf()
+    var i: usize = 1
+
+    while i + 1 < b.len
+        if b[i] == u8('\\') && i + 2 < b.len
+            i += 1
+            out.push(if b[i] == u8('n') then u8(10) elif b[i] == u8('t') then u8(9) else b[i])
+        else
+            out.push(b[i])
+
+        i += 1
+
+    out
+end unquote
+
+// The value of a number token, or none.
+number(tok: string) -> Option[int]
+    val b = tok.bytes
+
+    if b.len == 3 && b[0] == u8('\'') && b[2] == u8('\'') then return Some(int(b[1]))
+
+    var neg = false
+    var t = tok
+
+    if t.starts_with("-")
+        neg = true
+        t = t[1..<t.bytes.len]
+
+    val v = if t.starts_with("0x") || t.starts_with("0X")
+        parse_int_base(t[2..<t.bytes.len], 16)
+    else
+        parse_int(t)
+
+    v match
+        Ok(n) -> Some(if neg then -n else n)
+        Err(_) -> None
+
+private number_in(tok: string, lo: int, hi: int, line: int, what: string) -> Result[int, AsmError]
+    number(tok) match
+        Some(n) ->
+            if n < lo || n > hi then return err(line, s"$what $n is outside $lo..$hi")
+
+            Ok(n)
+        None -> err(line, s"'$tok' is not a number")
+
+// The whole source, read into segments: pass one.
+private struct Reading
+    segs: Buf[SegSrc]
+    entry_seg: int
+    entry_name: string
+    entry_line: int
+
+private read_source(src: string) -> Result[Reading, AsmError]
+    var segs: Buf[SegSrc] = buf()
+    var entry_seg = -1
+    var entry_name = ""
+    var entry_line = 0
+    var started = false
+    var no = 0
+
+    segs.push(seg_src("MAIN"))
+
+    for text in src.lines()
+        no += 1
+
+        var toks = tokens(text, no)?
+
+        if toks.len() == 0 then continue
+
+        var seg = segs[segs.len() - 1]
+
+        if toks[0].ends_with(":") && !toks[0].starts_with("\"")
+            val name = toks[0][0..<toks[0].bytes.len - 1]
+
+            if name == "" then return err(no, "a label has no name")
+            if seg.labels.get(name) != None then return err(no, s"label '$name' is defined twice")
+
+            seg.labels.put(name, 0)
+            seg.items.push(Item.Label(name))
+
+            var rest: Buf[string] = buf()
+
+            for k in 1..<toks.len() do rest.push(toks[k])
+
+            toks = rest
+
+            if toks.len() == 0 then continue
+
+        val head = toks[0]
+
+        if head == ".segment"
+            if toks.len() != 2 then return err(no, ".segment takes a name")
+            if toks[1].bytes.len > 8 then return err(no, "a segment name is at most eight characters")
+
+            for s in segs
+                if s.name == toks[1] && (started || segs.len() > 1) then return err(no, s"segment '${toks[1]}' is defined twice")
+
+            if !started && segs.len() == 1 then segs[0] = seg_src(toks[1]) else segs.push(seg_src(toks[1]))
+
+            started = true
+        elif head == ".entry"
+            if toks.len() != 2 then return err(no, ".entry takes a procedure name")
+
+            entry_seg = int(segs.len()) - 1
+            entry_name = toks[1]
+            entry_line = no
+        elif head == ".proc"
+            if toks.len() != 5 then return err(no, ".proc takes a name, a level, parameter bytes and local bytes")
+            if seg.proc_names.get(toks[1]) != None then return err(no, s"procedure '${toks[1]}' is defined twice")
+            if seg.procs.len() >= 255 then return err(no, "a segment has at most 255 procedures")
+
+            val level = number_in(toks[2], 1, 255, no, "a level")?
+            val params = number_in(toks[3], 0, 65535, no, "a parameter size")?
+            val locals = number_in(toks[4], 0, 65535, no, "a local size")?
+
+            seg.proc_names.put(toks[1], int(seg.procs.len()) + 1)
+            seg.items.push(Item.ProcStart(seg.procs.len()))
+            seg.procs.push(Proc(0, u8(level), u16(params), u16(locals)))
+            started = true
+        elif head == ".const"
+            if toks.len() < 3 then return err(no, ".const takes a name and a value")
+            if seg.consts.get(toks[1]) != None then return err(no, s"constant '${toks[1]}' is defined twice")
+
+            seg.consts.put(toks[1], int(seg.pool.len()))
+            const_bytes(&seg.pool, toks, no)?
+            started = true
+        elif head == ".byte"
+            var raw: Buf[u8] = buf()
+
+            for k in 1..<toks.len() do raw.push(u8(number_in(toks[k], 0, 255, no, "a byte")?))
+
+            seg.items.push(Item.Raw(raw))
+            started = true
+        elif head.starts_with(".")
+            return err(no, s"unknown directive '$head'")
+        else
+            val info = op_named(head.to_upper()) match
+                Some(o) -> o
+                None -> return err(no, s"unknown opcode '$head'")
+
+            var args: Buf[string] = buf()
+
+            for k in 1..<toks.len() do args.push(toks[k])
+
+            seg.items.push(Item.Inst(info, args, no))
+            started = true
+    end for
+
+    Ok(Reading(segs, entry_seg, entry_name, entry_line))
+end read_source
+
+// Appends the pool bytes `.const`'s value tokens (from the third) stand for.
+private const_bytes(pool: *Buf[u8], toks: Buf[string], line: int) -> Result[unit, AsmError]
+    val kind = toks[2]
+
+    if kind.starts_with("\"")
+        if toks.len() != 3 then return err(line, "a string constant is one string")
+
+        for c in unquote(kind) do pool.push(c)
+    elif kind == "bytes"
+        for k in 3..<toks.len() do pool.push(u8(number_in(toks[k], 0, 255, line, "a byte")?))
+    elif kind == "words"
+        for k in 3..<toks.len()
+            val w = u16.wrap(number_in(toks[k], -32768, 65535, line, "a word")?)
+
+            pool.push(u8.wrap(w))
+            pool.push(u8.wrap(w >> 8))
+    elif kind == "set"
+        var bits: [32]u8 = [0; 32]
+
+        for k in 3..<toks.len()
+            val parts = toks[k].split("..")
+            val lo = number_in(parts[0], 0, 255, line, "a set element")?
+            val hi = if parts.len == 2 then number_in(parts[1], 0, 255, line, "a set element")? else lo
+
+            for e in lo..hi do bits[usize(e) / 8] |= u8(1) << u8(e % 8)
+
+        for x in bits do pool.push(x)
+    elif kind == "real"
+        if toks.len() != 4 then return err(line, "a real constant is one number")
+
+        val bits = real_bits(toks[3], line)?
+
+        for k in 0..<4 do pool.push(u8.wrap(bits >> u32(8 * k)))
+    else
+        return err(line, s"unknown constant kind '$kind'")
+
+    Ok(())
+end const_bytes
+
+// The binary32 bits of an `LDCR` operand: `0x` and eight hex digits are the bits, anything else a
+// decimal number rounded to nearest.
+private real_bits(tok: string, line: int) -> Result[u32, AsmError]
+    if tok.starts_with("0x")
+        return parse_long_base(tok[2..<tok.bytes.len], 16) match
+            Ok(n) -> if n < 0 || n > 0xFFFFFFFF then err(line, "real bits are 32 bits") else Ok(u32(n))
+            Err(_) -> err(line, s"'$tok' is not a hex number")
+
+    parse_f32(tok) match
+        Ok(x) -> Ok(x.bits())
+        Err(_) -> err(line, s"'$tok' is not a real")
+
+// Appends a big operand (§ 4), short whenever it fits.
+put_big(out: *Buf[u8], v: int)
+    if v < 0x80 then
+        out.push(u8(v))
+    else
+        out.push(u8(0x80 | (v >> 8)))
+        out.push(u8.wrap(v))
+
+private put_word(out: *Buf[u8], v: int)
+    val w = u16.wrap(v)
+
+    out.push(u8.wrap(w))
+    out.push(u8.wrap(w >> 8))
+
+// The assembler's view of every segment, for operands naming another segment's procedure.
+private struct Ctx
+    segs: Buf[SegSrc]
+    // Whether label offsets are final: the first pass encodes with every label at 0.
+    final: bool
+
+// The code offset a jump operand names: a label of this segment, or `@N`.
+private target(ctx: *Ctx, seg: SegSrc, tok: string, line: int) -> Result[int, AsmError]
+    if tok.starts_with("@") then return number_in(tok[1..<tok.bytes.len], 0, 65535, line, "an offset")
+
+    seg.labels.get(tok) match
+        Some(at) -> Ok(if ctx.final then at else 0)
+        None -> err(line, s"there is no label '$tok'")
+
+// A relative jump word from `end` to `to`.
+private put_rel(out: *Buf[u8], to: int, end: int, line: int) -> Result[unit, AsmError]
+    val rel = to - end
+
+    if rel < -32768 || rel > 32767 then return err(line, "a jump is too far")
+
+    put_word(out, rel)
+    Ok(())
+
+// A procedure operand of segment `seg`: its name or number.
+private proc_number(seg: SegSrc, tok: string, line: int) -> Result[int, AsmError]
+    seg.proc_names.get(tok) match
+        Some(n) -> return Ok(n)
+        None -> ()
+
+    number(tok) match
+        Some(n) -> if n < 0 || n > 255 then err(line, s"procedure $n is outside 0..255") else Ok(n)
+        None -> err(line, s"there is no procedure '$tok' in segment '${seg.name}'")
+
+private seg_number(ctx: *Ctx, tok: string, line: int) -> Result[int, AsmError]
+    for i in 0..<ctx.segs.len()
+        if ctx.segs[i].name == tok then return Ok(int(i))
+
+    number_in(tok, 0, 255, line, "a segment")
+
+private want(args: Buf[string], n: usize, info: OpInfo, line: int) -> Result[unit, AsmError]
+    if args.len() != n then return err(line, s"${info.name} takes $n operand${if n == 1 then "" else "s"}")
+
+    Ok(())
+
+// The `ub` operand of `info`: a name where the opcode takes one, else a number.
+private byte_operand(ctx: *Ctx, seg: SegSrc, info: OpInfo, tok: string, line: int) -> Result[int, AsmError]
+    if info.code == CALL || info.code == LPA then return proc_number(seg, tok, line)
+
+    if info.code == CSP
+        service_named(tok.to_upper()) match
+            Some(n) -> return Ok(int(n))
+            None -> ()
+
+    if info.code == TRP
+        trap_named(tok.to_upper()) match
+            Some(n) -> return Ok(int(n))
+            None -> ()
+
+    number_in(tok, 0, 255, line, "a byte operand")
+
+// The `B` operand of `info`: a pool entry (`name` or `name+N`) for `LCA`, else a number.
+private big_operand(seg: SegSrc, info: OpInfo, tok: string, line: int) -> Result[int, AsmError]
+    if info.code == LCA
+        val parts = tok.split("+")
+
+        seg.consts.get(parts[0]) match
+            Some(at) ->
+                val off = if parts.len == 2 then number_in(parts[1], 0, 32767, line, "an offset")? else 0
+
+                if at + off > 32767 then return err(line, "a pool offset is past 32767")
+
+                return Ok(at + off)
+            None -> ()
+
+    number_in(tok, 0, 32767, line, "a big operand")
+
+// The bytes of one instruction at code offset `at`.
+private encode_inst(ctx: *Ctx, seg: SegSrc, info: OpInfo, args: Buf[string], line: int, at: int) -> Result[Buf[u8], AsmError]
+    var out: Buf[u8] = buf()
+
+    out.push(info.code)
+
+    info.form match
+        Plain -> want(args, 0, info, line)?
+        Byte ->
+            want(args, 1, info, line)?
+            out.push(u8(byte_operand(ctx, seg, info, args[0], line)?))
+        Big ->
+            want(args, 1, info, line)?
+            put_big(&out, big_operand(seg, info, args[0], line)?)
+        Word ->
+            want(args, 1, info, line)?
+            put_word(&out, number_in(args[0], -32768, 65535, line, "a word")?)
+        Real ->
+            want(args, 1, info, line)?
+
+            val bits = real_bits(args[0], line)?
+
+            for k in 0..<4 do out.push(u8.wrap(bits >> u32(8 * k)))
+        Jump ->
+            want(args, 1, info, line)?
+            put_rel(&out, target(ctx, seg, args[0], line)?, at + 3, line)?
+        ByteBig ->
+            want(args, 2, info, line)?
+            out.push(u8(number_in(args[0], 0, 255, line, "a level count")?))
+            put_big(&out, number_in(args[1], 0, 32767, line, "a big operand")?)
+        ByteByte ->
+            want(args, 2, info, line)?
+
+            val s = seg_number(ctx, args[0], line)?
+
+            out.push(u8(s))
+
+            val p = if usize(s) < ctx.segs.len() then proc_number(ctx.segs[usize(s)], args[1], line)? else number_in(args[1], 0, 255, line, "a procedure")?
+
+            out.push(u8(p))
+        WordWord ->
+            want(args, 2, info, line)?
+            put_word(&out, number_in(args[0], -32768, 32767, line, "a bound")?)
+            put_word(&out, number_in(args[1], -32768, 32767, line, "a bound")?)
+        ByteWord ->
+            want(args, 2, info, line)?
+            out.push(u8(number_in(args[0], 0, 255, line, "a level count")?))
+            put_word(&out, target(ctx, seg, args[1], line)?)
+        Case ->
+            if args.len() < 3 then return err(line, "XJP takes lo, hi and a label for each value")
+
+            val lo = number_in(args[0], -32768, 32767, line, "a bound")?
+            val hi = number_in(args[1], -32768, 32767, line, "a bound")?
+
+            if hi < lo then return err(line, "XJP's hi is below its lo")
+            if int(args.len()) - 2 != hi - lo + 1 then return err(line, s"XJP $lo..$hi takes ${hi - lo + 1} labels")
+
+            put_word(&out, lo)
+            put_word(&out, hi)
+
+            val end = at + 5 + 2 * (hi - lo + 1)
+
+            for k in 2..<args.len() do put_rel(&out, target(ctx, seg, args[k], line)?, end, line)?
+
+    Ok(out)
+end encode_inst
+
+// Lays out segment `i`'s code: sets every label's offset and procedure's entry, and answers the code.
+private lay_out(ctx: *Ctx, i: usize) -> Result[Buf[u8], AsmError]
+    var seg = ctx.segs[i]
+    var code: Buf[u8] = buf()
+
+    for item in seg.items
+        item match
+            ProcStart(index) -> seg.procs[index] = Proc(u16(code.len()), seg.procs[index].level, seg.procs[index].params, seg.procs[index].locals)
+            Label(name) -> seg.labels.put(name, int(code.len()))
+            Raw(bytes) -> for b in bytes do code.push(b)
+            Inst(info, args, line) ->
+                if !ctx.final && seg.procs.len() == 0 then return err(line, "an instruction comes before the first .proc")
+
+                val bytes = encode_inst(ctx, seg, info, args, line, int(code.len()))?
+
+                for b in bytes do code.push(b)
+
+        if code.len() > 65535 then return err(0, s"segment '${seg.name}' has more than 65535 bytes of code")
+
+    Ok(code)
+end lay_out
+
+// The code file `src` assembles to, or the first reason it is refused.
+assemble(src: string) -> Result[CodeFile, AsmError]
+    val r = read_source(src)?
+    var ctx = Ctx(r.segs, false)
+
+    for i in 0..<ctx.segs.len() do lay_out(&ctx, i)?
+
+    ctx.final = true
+
+    var segments: Buf[Segment] = buf()
+
+    for i in 0..<ctx.segs.len()
+        val code = lay_out(&ctx, i)?
+        val s = ctx.segs[i]
+
+        if s.pool.len() > 32768 then return err(0, s"segment '${s.name}' has more than 32768 bytes of pool")
+
+        segments.push(Segment(s.name, s.procs, code, s.pool))
+
+    var entry_seg = 0
+    var entry_proc = 1
+
+    if r.entry_seg >= 0
+        entry_seg = r.entry_seg
+        entry_proc = ctx.segs[usize(entry_seg)].proc_names.get(r.entry_name) match
+            Some(n) -> n
+            None -> return err(r.entry_line, s"there is no procedure '${r.entry_name}' to enter")
+
+    if segments[usize(entry_seg)].procs.len() == 0 then return err(0, "there is no procedure to enter")
+
+    Ok(CodeFile(segments, u8(entry_seg), u8(entry_proc)))
+end assemble

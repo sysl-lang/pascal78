@@ -1,0 +1,61 @@
+; Reals: a quotient and a square root written in both forms, 0.1 summed ten times in binary32, trunc
+; and round of -2.5, and an integer converted under a real.
+.proc main 1 0 6            ; sum at 8 (4 bytes), i at 12
+    LDCR 1.0                ; writeln(1/3)
+    LDCR 3.0
+    DVR
+    LDCB 13
+    CSP WRR
+    CSP WLN
+    LDCR 2.0                ; writeln(sqrt(2):10:6)
+    CSP SQT
+    LDCB 10
+    LDCB 6
+    CSP WRF
+    CSP WLN
+    LDCB 10                 ; for i := 10 downto 1 do sum := sum + 0.1
+    STL 12
+add:
+    LLA 8
+    LLA 8
+    LDM 2
+    LDCR 0.1
+    ADR
+    STM 2
+    LDL 12
+    DECI 1
+    DUP
+    STL 12
+    LDCB 0
+    GRTI
+    FJP shown
+    UJP add
+shown:
+    LLA 8                   ; writeln(sum:15); writeln(sum:0:9)
+    LDM 2
+    LDCB 15
+    CSP WRR
+    CSP WLN
+    LLA 8
+    LDM 2
+    LDCB 0
+    LDCB 9
+    CSP WRF
+    CSP WLN
+    LDCR -2.5               ; writeln(trunc(-2.5):3, round(-2.5):3, 7 * 0.5:5:2)
+    TNC
+    LDCB 3
+    CSP WRI
+    LDCR -2.5
+    RND
+    LDCB 3
+    CSP WRI
+    LDCI 7
+    LDCR 0.5
+    FLO
+    MPR
+    LDCB 5
+    LDCB 2
+    CSP WRF
+    CSP WLN
+    RET 0

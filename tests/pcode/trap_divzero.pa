@@ -1,0 +1,11 @@
+; write('x'); write(10 div 0)
+.proc main 1 0 0
+    LDCB 'x'
+    LDCB 1
+    CSP WRC
+    LDCB 10
+    LDCB 0
+    DVI
+    LDCB 1
+    CSP WRI
+    RET 0

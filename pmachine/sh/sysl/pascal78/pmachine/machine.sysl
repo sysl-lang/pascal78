@@ -1,0 +1,720 @@
+module sh.sysl.pascal78.pmachine
+
+// The p-machine (`docs/pcode.md`): the registers of § 2, the frames and static links of § 3, every
+// opcode of § 6 with the traps of § 5, over a 64 KB data space. The host services of § 9 and the heap
+// are `services.sysl`.
+//
+// **Every operation that can trap answers a `Result` whose error is the trap's reason**, and `step`
+// turns one into a `Trap` naming where it happened, so an opcode's body reads as its table row.
+
+import pcode.sh.sysl.pascal78.pcode.{CodeFile, Proc, op_info, trap_name}
+import pcode.sh.sysl.pascal78.pcode as pc
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.io.Reader
+
+// The trap reasons (§ 5).
+val OVERFLOW: u8 = 1
+val DIVZERO: u8 = 2
+val MODULUS: u8 = 3
+val RANGE: u8 = 4
+val NIL: u8 = 5
+val SETRANGE: u8 = 6
+val CASE: u8 = 7
+val REALOVERFLOW: u8 = 8
+val REALDOMAIN: u8 = 9
+val CONVERT: u8 = 10
+val STACK: u8 = 11
+val HEAP: u8 = 12
+val INPUT: u8 = 13
+val EOF: u8 = 14
+val OPCODE: u8 = 15
+val CALL: u8 = 16
+val SERVICE: u8 = 17
+val DISPOSE: u8 = 18
+
+// The data space this interpreter uses (§ 10): the pools from `DATA_LO`, the stack down from `DATA_HI`.
+val DATA_LO: u16 = 0x0100
+val DATA_HI: u16 = 0xFF00
+
+// The bytes a call keeps free below its frame, and `NEW` below SP (§ 3).
+val HEADROOM = 512
+
+// The mark's size and the offsets in it (§ 3).
+val MARK = 8
+
+// Where and why the program trapped.
+struct Trap derives Eq
+    reason: u8
+    seg: u8
+    proc: u8
+    pc: u16
+    op: u8
+
+impl Display for Trap
+    display(self, out: *Writer, fmt: FormatSpec)
+        out.write(f"p-machine trap: ${trap_name(self.reason)} at segment ${self.seg} proc ${self.proc} pc 0x${self.pc}%04X op 0x${self.op}%02X".bytes)
+
+// How a run ended.
+enum Outcome derives Eq, Display
+    // The program block returned.
+    Halted
+    // A trap ended it.
+    Trapped(t: Trap)
+    // The step limit was reached first.
+    Limit
+
+// A loaded segment: its code and procedure table, and where its pool sits in data space.
+struct Loaded
+    code: Buf[u8]
+    procs: Buf[Proc]
+    pool_base: u16
+    pool_len: u16
+
+// A heap block.
+struct Block derives Eq
+    addr: u16
+    size: u16
+
+// The machine.
+struct Machine
+    mem: Buf[u8]
+    segs: Buf[Loaded]
+
+    pc: u16
+    sp: u16
+    mp: u16
+    gp: u16
+    np: u16
+    seg: u8
+    proc: u8
+
+    // The live heap blocks, by address, and the freed ones below NP.
+    live: Map[int, int]
+    free: Buf[Block]
+
+    // The console: output to `out`, input from `input` with one byte of lookahead (-2 none read yet,
+    // -1 the end).
+    out: *Writer
+    input: *Reader
+    peeked: int
+
+    // Instructions executed.
+    steps: u64
+    // The instruction being executed: where it started and its opcode.
+    at: u16
+    op: u8
+end Machine
+
+// A machine with `f` loaded, its console on `out` and `input`, and the entry procedure called: ready
+// to `run`. Answers why the file cannot be loaded (pools past the data space) instead.
+load(f: CodeFile, out: *Writer, input: *Reader) -> Result[Machine, string]
+    var segs: Buf[Loaded] = buf()
+    var mem = buf_filled(65536, u8(0))
+    var at = int(DATA_LO)
+
+    for s in f.segments
+        if at + int(s.pool.len()) + HEADROOM + 256 > int(DATA_HI) then return Err("the constant pools do not fit in data space")
+
+        for i in 0..<s.pool.len() do mem[usize(at) + i] = s.pool[i]
+
+        segs.push(Loaded(s.code, s.procs, u16(at), u16(s.pool.len())))
+        at += int(s.pool.len())
+
+    var m = Machine(mem, segs, 0, DATA_HI, 0, 0, u16(at), 0, 0, map(), buf(), out, input, -2, 0, 0, 0)
+
+    m.enter(f.entry_seg, f.entry_proc, 0) match
+        Ok(_) -> ()
+        Err(r) -> return Err(s"the entry procedure cannot be called: ${trap_name(r)}")
+
+    m.gp = m.mp
+    Ok(m)
+end load
+
+impl Machine
+    rd8(self, a: u16) -> u8 = self.mem[usize(a)]
+
+    wr8(*self, a: u16, v: u8)
+        self.mem[usize(a)] = v
+
+    rd16(self, a: u16) -> u16 = u16(self.rd8(a)) | (u16(self.rd8(a +% 1)) << 8)
+
+    wr16(*self, a: u16, v: u16)
+        self.wr8(a, u8.wrap(v))
+        self.wr8(a +% 1, u8.wrap(v >> 8))
+
+    rd32(self, a: u16) -> u32 = u32(self.rd16(a)) | (u32(self.rd16(a +% 2)) << 16)
+
+    wr32(*self, a: u16, v: u32)
+        self.wr16(a, u16.wrap(v))
+        self.wr16(a +% 2, u16.wrap(v >> 16))
+
+    // The stack (§ 2): a push decrements SP first.
+    push(*self, w: u16)
+        self.sp -%= 2
+        self.wr16(self.sp, w)
+
+    pop(*self) -> u16
+        val w = self.rd16(self.sp)
+
+        self.sp +%= 2
+        w
+
+    pop_int(*self) -> int = int(i16.wrap(self.pop()))
+
+    // Pushes an integer result, trapping `OVERFLOW` outside −32768..32767.
+    push_int(*self, v: int) -> Result[unit, u8]
+        if v < -32768 || v > 32767 then return Err(OVERFLOW)
+
+        self.push(u16.wrap(v))
+        Ok(())
+
+    push_bool(*self, b: bool) = self.push(if b then 1 else 0)
+
+    // Pops an address that is about to be read or written through, trapping `NIL` on 0.
+    pop_addr(*self) -> Result[u16, u8]
+        val a = self.pop()
+
+        if a == 0 then Err(NIL) else Ok(a)
+
+    pop_real(*self) -> f32
+        val x = f32.from_bits(self.rd32(self.sp))
+
+        self.sp +%= 4
+        x
+
+    push_real(*self, x: f32)
+        self.sp -%= 4
+        self.wr32(self.sp, x.bits())
+
+    // Pushes a real result, trapping `REALOVERFLOW` on an infinity or a NaN (§ 7).
+    real_result(*self, x: f32) -> Result[unit, u8]
+        if !x.is_finite() then return Err(REALOVERFLOW)
+
+        self.push_real(x)
+        Ok(())
+
+    pop_set(*self) -> [32]u8
+        var s: [32]u8 = [0; 32]
+
+        for i in 0..<32 do s[i] = self.rd8(self.sp +% u16(i))
+
+        self.sp +%= 32
+        s
+
+    push_set(*self, s: [32]u8)
+        self.sp -%= 32
+
+        for i in 0..<32 do self.wr8(self.sp +% u16(i), s[i])
+
+    // The next code byte of the current segment; running off the code traps `OPCODE`.
+    fetch8(*self) -> Result[u8, u8]
+        val code = self.segs[usize(self.seg)].code
+
+        if usize(self.pc) >= code.len() then return Err(OPCODE)
+
+        val b = code[usize(self.pc)]
+
+        self.pc +%= 1
+        Ok(b)
+
+    fetch16(*self) -> Result[u16, u8]
+        val lo = self.fetch8()?
+        val hi = self.fetch8()?
+
+        Ok(u16(lo) | (u16(hi) << 8))
+
+    // A big operand (§ 4), short or long.
+    fetch_big(*self) -> Result[u16, u8]
+        val first = self.fetch8()?
+
+        if first < 0x80 then return Ok(u16(first))
+
+        Ok((u16(first & 0x7F) << 8) | u16(self.fetch8()?))
+
+    // The current procedure's table entry.
+    current(self) -> Proc = self.segs[usize(self.seg)].procs[usize(self.proc) - 1]
+
+    // The frame `d` static links up from MP.
+    up(self, d: u8) -> u16
+        var f = self.mp
+
+        for _ in 0..<d do f = self.rd16(f)
+
+        f
+
+    // Procedure `p` of segment `s`, or `CALL`.
+    proc_of(self, s: u8, p: u8) -> Result[Proc, u8]
+        if usize(s) >= self.segs.len() then return Err(CALL)
+
+        val procs = self.segs[usize(s)].procs
+
+        if p == 0 || usize(p) > procs.len() then return Err(CALL)
+
+        Ok(procs[usize(p) - 1])
+
+    // The static link a call from here to a procedure at `level` uses (§ 3).
+    link_for(self, level: u8) -> Result[u16, u8]
+        val c = self.current().level
+
+        if level < 2 || int(level) > int(c) + 1 then return Err(CALL)
+
+        Ok(self.up(c + 1 - level))
+
+    // Builds the frame of procedure `p` of segment `s` with static link `sl` and enters it (§ 3).
+    enter(*self, s: u8, p: u8, sl: u16) -> Result[unit, u8]
+        val callee = self.proc_of(s, p)?
+        val l = int(callee.locals)
+        val new_sp = int(self.sp) - l - MARK
+
+        if new_sp < int(self.np) + HEADROOM then return Err(STACK)
+
+        self.sp = u16(new_sp)
+
+        for i in 0..<l do self.wr8(u16(new_sp + MARK + i), 0)
+
+        self.wr16(self.sp, sl)
+        self.wr16(self.sp +% 2, self.mp)
+        self.wr16(self.sp +% 4, self.pc)
+        self.wr8(self.sp +% 6, p)
+        self.wr8(self.sp +% 7, s)
+        self.mp = self.sp
+        self.seg = s
+        self.proc = p
+        self.pc = callee.entry
+        Ok(())
+    end enter
+
+    // `CALL`/`CXP`: the static link from the levels.
+    call(*self, s: u8, p: u8) -> Result[unit, u8]
+        val callee = self.proc_of(s, p)?
+
+        self.enter(s, p, self.link_for(callee.level)?)
+
+    // `RET n`; answers whether the program block returned.
+    ret(*self, n: u8) -> bool
+        val k = 2 * int(n)
+        var result: Buf[u8] = buf()
+
+        for i in 0..<k do result.push(self.rd8(self.sp +% u16(i)))
+
+        val me = self.current()
+        val base = int(self.mp) + MARK + int(me.locals) + int(me.params)
+        val dyn = self.rd16(self.mp +% 2)
+
+        if dyn == 0 then return true
+
+        self.pc = self.rd16(self.mp +% 4)
+        self.mp = dyn
+        self.proc = self.rd8(dyn +% 6)
+        self.seg = self.rd8(dyn +% 7)
+        self.sp = u16.wrap(base - k)
+
+        for i in 0..<k do self.wr8(self.sp +% u16(i), result[usize(i)])
+
+        false
+    end ret
+
+    // A relative jump by the signed word just fetched.
+    jump(*self, rel: u16)
+        self.pc = self.pc +% rel
+
+    // Runs until the program halts or traps, or `limit` instructions have run.
+    run(*self, limit: u64) -> Outcome
+        var n: u64 = 0
+
+        while n < limit
+            val o = self.step()
+
+            if o != Limit then return o
+
+            n += 1
+
+        Limit
+
+    // One instruction: `Limit` when it simply ran.
+    step(*self) -> Outcome
+        val seg = self.seg
+        val proc = self.proc
+
+        self.at = self.pc
+        self.op = 0
+        self.steps += 1
+
+        self.execute() match
+            Ok(halted) -> if halted then Halted else Limit
+            Err(r) -> Trapped(Trap(r, seg, proc, self.at, self.op))
+
+    // The integer binary operations: `i j → k`.
+    private arith(*self, op: u8) -> Result[unit, u8]
+        val j = self.pop_int()
+        val i = self.pop_int()
+
+        if op == pc.ADI then return self.push_int(i + j)
+        if op == pc.SBI then return self.push_int(i - j)
+        if op == pc.MPI then return self.push_int(i * j)
+
+        if j == 0 then return Err(DIVZERO)
+        if op == pc.DVI then return self.push_int(i / j)
+        if j < 0 then return Err(MODULUS)
+
+        val k = i % j
+
+        self.push_int(if k < 0 then k + j else k)
+
+    // The comparisons, `x y → b`, from the sign of x − y and the opcode's place in its row of six.
+    private compare(*self, row: u8, op: u8, order: int)
+        val b = op - row match
+            0 -> order == 0
+            1 -> order != 0
+            2 -> order < 0
+            3 -> order <= 0
+            4 -> order > 0
+            else order >= 0
+
+        self.push_bool(b)
+
+    private real_arith(*self, op: u8) -> Result[unit, u8]
+        val b = self.pop_real()
+        val a = self.pop_real()
+
+        if op == pc.ADR then return self.real_result(a + b)
+        if op == pc.SBR then return self.real_result(a - b)
+        if op == pc.MPR then return self.real_result(a * b)
+        if b == 0.0 then return Err(DIVZERO)
+
+        self.real_result(a / b)
+
+    // `TNC` (`round` false) and `RND` (§ 6).
+    private to_int(*self, round: bool) -> Result[unit, u8]
+        val x = self.pop_real()
+        var t = x.trunc()
+
+        if round
+            val f = x - t
+
+            if f >= 0.5 then t += 1.0 elif f <= -0.5 then t -= 1.0
+
+        if !(t >= -32768.0 && t <= 32767.0) then return Err(CONVERT)
+
+        self.push(u16.wrap(int(t)))
+        Ok(())
+
+    private set_op(*self, op: u8)
+        val b = self.pop_set()
+        val a = self.pop_set()
+        var r: [32]u8 = [0; 32]
+
+        for i in 0..<32
+            r[i] = if op == pc.UNI then a[i] | b[i] elif op == pc.INT then a[i] & b[i] else a[i] & ~b[i]
+
+        self.push_set(r)
+
+    private set_compare(*self, op: u8)
+        val b = self.pop_set()
+        val a = self.pop_set()
+        var eq = true
+        var sub = true
+        var sup = true
+
+        for i in 0..<32
+            if a[i] != b[i] then eq = false
+            if a[i] & ~b[i] != 0 then sub = false
+            if b[i] & ~a[i] != 0 then sup = false
+
+        self.push_bool(if op == pc.EQUS then eq elif op == pc.NEQS then !eq elif op == pc.LEQS then sub else sup)
+
+    // The `…M` comparisons: B bytes at two addresses.
+    private bytes_compare(*self, op: u8) -> Result[unit, u8]
+        val n = self.fetch_big()?
+        val a2 = self.pop_addr()?
+        val a1 = self.pop_addr()?
+        var order = 0
+
+        for i in 0..<n
+            val x = self.rd8(a1 +% i)
+            val y = self.rd8(a2 +% i)
+
+            if x != y
+                order = if x < y then -1 else 1
+                break
+
+        self.compare(pc.EQUM, op, order)
+        Ok(())
+
+    // `I`'s copy of `n` bytes from `from` to `to`, as if through a temporary.
+    private copy(*self, to: u16, from: u16, n: int)
+        var tmp: Buf[u8] = buf()
+
+        for i in 0..<n do tmp.push(self.rd8(from +% u16.wrap(i)))
+        for i in 0..<n do self.wr8(to +% u16.wrap(i), tmp[usize(i)])
+
+    // Executes the instruction at PC; answers whether the program halted.
+    execute(*self) -> Result[bool, u8]
+        val op = self.fetch8()?
+
+        self.op = op
+
+        if op == pc.NOP then return Ok(false)
+        if op == pc.LDCN then self.push(0)
+        elif op == pc.LDCB then self.push(u16(self.fetch8()?))
+        elif op == pc.LDCI then self.push(self.fetch16()?)
+        elif op == pc.LDCR
+            val lo = self.fetch16()?
+            val hi = self.fetch16()?
+
+            self.push(hi)
+            self.push(lo)
+        elif op == pc.LCA
+            val b = self.fetch_big()?
+            val s = self.segs[usize(self.seg)]
+
+            if b >= s.pool_len then return Err(OPCODE)
+
+            self.push(s.pool_base +% b)
+        elif op == pc.DUP then self.push(self.rd16(self.sp))
+        elif op == pc.DRP then self.sp +%= 2
+        elif op == pc.LDL then self.push(self.rd16(self.mp +% self.fetch_big()?))
+        elif op == pc.STL
+            val a = self.mp +% self.fetch_big()?
+
+            self.wr16(a, self.pop())
+        elif op == pc.LLA then self.push(self.mp +% self.fetch_big()?)
+        elif op == pc.LDG then self.push(self.rd16(self.gp +% self.fetch_big()?))
+        elif op == pc.STG
+            val a = self.gp +% self.fetch_big()?
+
+            self.wr16(a, self.pop())
+        elif op == pc.LGA then self.push(self.gp +% self.fetch_big()?)
+        elif op == pc.LDI || op == pc.STI || op == pc.LIA
+            val d = self.fetch8()?
+            val a = self.up(d) +% self.fetch_big()?
+
+            if op == pc.LDI then self.push(self.rd16(a)) elif op == pc.STI then self.wr16(a, self.pop()) else self.push(a)
+        elif op == pc.IND
+            val b = self.fetch_big()?
+            val a = self.pop_addr()?
+
+            self.push(self.rd16(a +% b))
+        elif op == pc.STO
+            val v = self.pop()
+            val a = self.pop_addr()?
+
+            self.wr16(a, v)
+        elif op == pc.LDB
+            val a = self.pop_addr()?
+
+            self.push(u16(self.rd8(a)))
+        elif op == pc.STB
+            val v = self.pop()
+            val a = self.pop_addr()?
+
+            self.wr8(a, u8.wrap(v))
+        elif op == pc.LDM
+            val k = 2 * int(self.fetch8()?)
+            val a = self.pop_addr()?
+
+            self.sp -%= u16(k)
+            self.copy(self.sp, a, k)
+        elif op == pc.STM
+            val k = 2 * int(self.fetch8()?)
+            val a = self.rd16(self.sp +% u16(k))
+
+            if a == 0 then return Err(NIL)
+
+            self.copy(a, self.sp, k)
+            self.sp +%= u16(k + 2)
+        elif op == pc.MOV
+            val n = self.fetch_big()?
+            val from = self.pop_addr()?
+            val to = self.pop_addr()?
+
+            self.copy(to, from, int(n))
+        elif op == pc.INCA
+            val b = self.fetch_big()?
+
+            self.push(self.pop() +% b)
+        elif op == pc.IXA
+            val b = int(self.fetch_big()?)
+            val i = self.pop_int()
+            val a = self.pop()
+
+            self.push(u16.wrap(int(a) + i * b))
+        elif op == pc.CHKN
+            if self.rd16(self.sp) == 0 then return Err(NIL)
+        elif op == pc.CHK
+            val lo = int(i16.wrap(self.fetch16()?))
+            val hi = int(i16.wrap(self.fetch16()?))
+            val v = int(i16.wrap(self.rd16(self.sp)))
+
+            if v < lo || v > hi then return Err(RANGE)
+        elif op >= pc.ADI && op <= pc.MODI then self.arith(op)?
+        elif op == pc.NGI then self.push_int(-self.pop_int())?
+        elif op == pc.ABI
+            val i = self.pop_int()
+
+            self.push_int(if i < 0 then -i else i)?
+        elif op == pc.SQI
+            val i = self.pop_int()
+
+            self.push_int(i * i)?
+        elif op == pc.ODD then self.push(self.pop() & 1)
+        elif op == pc.INCI
+            val b = int(self.fetch_big()?)
+
+            self.push_int(self.pop_int() + b)?
+        elif op == pc.DECI
+            val b = int(self.fetch_big()?)
+
+            self.push_int(self.pop_int() - b)?
+        elif op >= pc.EQUI && op <= pc.GEQI
+            val j = self.pop_int()
+            val i = self.pop_int()
+
+            self.compare(pc.EQUI, op, if i < j then -1 elif i > j then 1 else 0)
+        elif op == pc.AND then self.push(self.pop() & self.pop())
+        elif op == pc.IOR then self.push(self.pop() | self.pop())
+        elif op == pc.NOT then self.push(self.pop() ^ 1)
+        elif op >= pc.ADR && op <= pc.DVR then self.real_arith(op)?
+        elif op == pc.NGR then self.push_real(f32.from_bits(self.pop_real().bits() ^ 0x80000000))
+        elif op == pc.ABR then self.push_real(f32.from_bits(self.pop_real().bits() & 0x7FFFFFFF))
+        elif op == pc.SQR
+            val x = self.pop_real()
+
+            self.real_result(x * x)?
+        elif op == pc.FLT then self.push_real(f32(self.pop_int()))
+        elif op == pc.FLO
+            val r = self.pop_real()
+            val i = self.pop_int()
+
+            self.push_real(f32(i))
+            self.push_real(r)
+        elif op == pc.TNC then self.to_int(false)?
+        elif op == pc.RND then self.to_int(true)?
+        elif op >= pc.EQUR && op <= pc.GEQR
+            val b = self.pop_real()
+            val a = self.pop_real()
+
+            self.compare(pc.EQUR, op, if a < b then -1 elif a > b then 1 else 0)
+        elif op == pc.LDS
+            val n = self.fetch8()?
+
+            if n < 1 || n > 32 then return Err(OPCODE)
+
+            val a = self.pop_addr()?
+            var s: [32]u8 = [0; 32]
+
+            for i in 0..<n do s[usize(i)] = self.rd8(a +% u16(i))
+
+            self.push_set(s)
+        elif op == pc.STS
+            val n = self.fetch8()?
+
+            if n < 1 || n > 32 then return Err(OPCODE)
+
+            val s = self.pop_set()
+            val a = self.pop_addr()?
+
+            for i in usize(n)..<32
+                if s[i] != 0 then return Err(SETRANGE)
+
+            for i in 0..<n do self.wr8(a +% u16(i), s[usize(i)])
+        elif op == pc.SGS
+            val i = self.pop_int()
+
+            if i < 0 || i > 255 then return Err(SETRANGE)
+
+            var s: [32]u8 = [0; 32]
+
+            s[usize(i / 8)] = u8(1) << u8(i % 8)
+            self.push_set(s)
+        elif op == pc.SRS
+            val j = self.pop_int()
+            val i = self.pop_int()
+            var s: [32]u8 = [0; 32]
+
+            if i <= j
+                if i < 0 || j > 255 then return Err(SETRANGE)
+
+                for e in i..j do s[usize(e / 8)] |= u8(1) << u8(e % 8)
+
+            self.push_set(s)
+        elif op == pc.INN
+            val s = self.pop_set()
+            val i = self.pop_int()
+
+            self.push_bool(i >= 0 && i <= 255 && s[usize(i / 8)] & (u8(1) << u8(i % 8)) != 0)
+        elif op >= pc.UNI && op <= pc.DIF then self.set_op(op)
+        elif op >= pc.EQUS && op <= pc.GEQS then self.set_compare(op)
+        elif op >= pc.EQUM && op <= pc.GEQM then self.bytes_compare(op)?
+        elif op == pc.UJP then self.jump(self.fetch16()?)
+        elif op == pc.FJP
+            val rel = self.fetch16()?
+
+            if self.pop() == 0 then self.jump(rel)
+        elif op == pc.XJP
+            val lo = int(i16.wrap(self.fetch16()?))
+            val hi = int(i16.wrap(self.fetch16()?))
+
+            if hi < lo then return Err(OPCODE)
+
+            val table = self.pc
+            val end = table +% u16(2 * (hi - lo + 1))
+            val v = self.pop_int()
+
+            if v < lo || v > hi then return Err(CASE)
+
+            self.pc = table +% u16(2 * (v - lo))
+
+            val rel = self.fetch16()?
+
+            self.pc = end +% rel
+        elif op == pc.LJP
+            val d = self.fetch8()?
+            val t = self.fetch16()?
+
+            if d == 0 then return Err(OPCODE)
+
+            val f = self.up(d)
+
+            self.mp = f
+            self.sp = f
+            self.proc = self.rd8(f +% 6)
+            self.seg = self.rd8(f +% 7)
+            self.pc = t
+        elif op == pc.CALL
+            val p = self.fetch8()?
+
+            self.call(self.seg, p)?
+        elif op == pc.CXP
+            val s = self.fetch8()?
+            val p = self.fetch8()?
+
+            self.call(s, p)?
+        elif op == pc.LPA || op == pc.LXPA
+            val s = if op == pc.LXPA then self.fetch8()? else self.seg
+            val p = self.fetch8()?
+            val callee = self.proc_of(s, p)?
+
+            self.push(self.link_for(callee.level)?)
+            self.push((u16(s) << 8) | u16(p))
+        elif op == pc.CALLF
+            val id = self.pop()
+            val sl = self.pop()
+            val s = u8.wrap(id >> 8)
+            val p = u8.wrap(id)
+
+            if self.proc_of(s, p)?.level < 2 then return Err(CALL)
+
+            self.enter(s, p, sl)?
+        elif op == pc.RET then return Ok(self.ret(self.fetch8()?))
+        elif op == pc.NEW then self.new_block()?
+        elif op == pc.DSP then self.dispose()?
+        elif op == pc.CSP then self.service(self.fetch8()?)?
+        elif op == pc.TRP then return Err(self.fetch8()?)
+        else
+            return Err(OPCODE)
+
+        Ok(false)
+    end execute
+end Machine

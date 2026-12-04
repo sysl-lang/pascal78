@@ -1,0 +1,174 @@
+module sh.sysl.pascal78.pcode
+
+// The code file (`docs/pcode.md` § 8): a header, a segment directory, and one record per segment
+// holding its procedure table, its code and its constant pool. `write` and `read` are inverses:
+// `read(write(f))` is `f` for every file `read` accepts.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+
+// A procedure's entry in its segment's table.
+struct Proc derives Eq, Display
+    // The offset of its first instruction in the segment's code.
+    entry: u16
+    // Its lexical level: 1 for the program block.
+    level: u8
+    // The bytes of parameters its caller pushes.
+    params: u16
+    // The bytes of locals its frame holds.
+    locals: u16
+end Proc
+
+// A segment: its name (up to eight characters), procedures (procedure 1 first), code and pool.
+struct Segment
+    name: string
+    procs: Buf[Proc]
+    code: Buf[u8]
+    pool: Buf[u8]
+
+// A whole code file.
+struct CodeFile
+    segments: Buf[Segment]
+    entry_seg: u8
+    entry_proc: u8
+
+// The four bytes a code file starts with: "P78" and the format version.
+val MAGIC: [4]u8 = [0x50, 0x37, 0x38, 0x01]
+
+private put16(out: *Buf[u8], v: u16)
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+
+private get16(b: []const u8, at: usize) -> u16 = u16(b[at]) | (u16(b[at + 1]) << 8)
+
+// The segment record of `s`.
+private segment_bytes(s: Segment) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    put16(&out, u16(s.code.len()))
+    put16(&out, u16(s.pool.len()))
+    out.push(u8(s.procs.len()))
+    out.push(0)
+
+    for p in s.procs
+        put16(&out, p.entry)
+        out.push(p.level)
+        out.push(0)
+        put16(&out, p.params)
+        put16(&out, p.locals)
+
+    for b in s.code do out.push(b)
+    for b in s.pool do out.push(b)
+
+    out
+end segment_bytes
+
+// The bytes of `f`. Its segments, procedure tables, code and pools must fit the format's fields,
+// which the assembler guarantees.
+write(f: CodeFile) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for b in MAGIC do out.push(b)
+
+    out.push(u8(f.segments.len()))
+    out.push(f.entry_seg)
+    out.push(f.entry_proc)
+    out.push(0)
+
+    var records: Buf[Buf[u8]] = buf()
+    var at = 8 + 12 * f.segments.len()
+
+    for s in f.segments
+        val r = segment_bytes(s)
+
+        put16(&out, u16(at))
+        put16(&out, u16(r.len()))
+
+        for i in 0..<8 do out.push(if i < s.name.bytes.len then s.name.bytes[i] else u8(' '))
+
+        at += r.len()
+        records.push(r)
+
+    for r in records
+        for b in r do out.push(b)
+
+    out
+end write
+
+// The segment record at `b[at..<at + len]`, or why it is refused.
+private read_segment(b: []const u8, at: usize, len: usize, name: string) -> Result[Segment, string]
+    if len < 6 then return Err(s"segment '$name': its record is shorter than its header")
+
+    val c = usize(get16(b, at))
+    val k = usize(get16(b, at + 2))
+    val m = usize(b[at + 4])
+
+    if b[at + 5] != 0 then return Err(s"segment '$name': a reserved byte is not zero")
+    if len != 6 + 8 * m + c + k then return Err(s"segment '$name': its length is not 6 + 8m + C + K")
+
+    var procs: Buf[Proc] = buf()
+
+    for i in 0..<m
+        val p = at + 6 + 8 * i
+        val proc = Proc(get16(b, p), b[p + 2], get16(b, p + 4), get16(b, p + 6))
+
+        if b[p + 3] != 0 then return Err(s"segment '$name': procedure ${i + 1}'s reserved byte is not zero")
+        if usize(proc.entry) >= c then return Err(s"segment '$name': procedure ${i + 1}'s entry is past the code")
+        if proc.level == 0 then return Err(s"segment '$name': procedure ${i + 1} is at level 0")
+
+        procs.push(proc)
+
+    var code: Buf[u8] = buf()
+    var pool: Buf[u8] = buf()
+    val code_at = at + 6 + 8 * m
+
+    for i in 0..<c do code.push(b[code_at + i])
+    for i in 0..<k do pool.push(b[code_at + c + i])
+
+    Ok(Segment(name, procs, code, pool))
+end read_segment
+
+// The code file in `b`, or why it is refused (§ 8).
+read(b: []const u8) -> Result[CodeFile, string]
+    if b.len < 8 then return Err("the file is shorter than its header")
+
+    for i in 0..<4
+        if b[i] != MAGIC[i] then return Err("the file does not start with the p-code magic \"P78\" 0x01")
+
+    val n = usize(b[4])
+
+    if n == 0 then return Err("the file has no segments")
+    if b[7] != 0 then return Err("a reserved header byte is not zero")
+    if b.len < 8 + 12 * n then return Err("the segment directory runs past the end of the file")
+
+    var segments: Buf[Segment] = buf()
+
+    for i in 0..<n
+        val d = 8 + 12 * i
+        val at = usize(get16(b, d))
+        val len = usize(get16(b, d + 2))
+        var end_name = 8
+
+        while end_name > 0 && b[d + 4 + end_name - 1] == u8(' ') do end_name -= 1
+
+        val name = from_utf8_lossy(b[d + 4..<d + 4 + end_name])
+
+        if at + len > b.len then return Err(s"segment '$name' runs past the end of the file")
+
+        segments.push(read_segment(b, at, len, name)?)
+
+    val f = CodeFile(segments, b[5], b[6])
+    val es = usize(f.entry_seg)
+
+    if es >= n then return Err(s"the entry segment $es does not exist")
+
+    val ep = usize(f.entry_proc)
+
+    if ep == 0 || ep > f.segments[es].procs.len() then return Err(s"the entry procedure $ep does not exist")
+
+    val p = f.segments[es].procs[ep - 1]
+
+    if p.level != 1 || p.params != 0 then return Err("the entry procedure is not at level 1 with no parameters")
+
+    Ok(f)
+end read

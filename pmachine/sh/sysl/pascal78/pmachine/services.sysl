@@ -1,0 +1,308 @@
+module sh.sysl.pascal78.pmachine
+
+// The host services `CSP` calls (`docs/pcode.md` § 9) — the console's writes and reads and the real
+// functions — and the heap behind `NEW` and `DSP`.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, parse_f32, str_builder}
+
+// The service numbers (§ 9).
+val WRC: u8 = 0
+val WRI: u8 = 1
+val WRS: u8 = 2
+val WRB: u8 = 3
+val WRR: u8 = 4
+val WRF: u8 = 5
+val WLN: u8 = 6
+val RDC: u8 = 7
+val RDI: u8 = 8
+val RDR: u8 = 9
+val RLN: u8 = 10
+val SEOF: u8 = 11
+val SEOL: u8 = 12
+val SQT: u8 = 16
+val SIN: u8 = 17
+val COS: u8 = 18
+val EXP: u8 = 19
+val LN: u8 = 20
+val ATN: u8 = 21
+
+private val LF = 10
+
+// `r`'s floating form in `w` characters (§ 9): the sign place, one digit, the point, w − 7 digits,
+// `E`, the exponent's sign and two digits.
+floating(r: f32, w: int) -> string
+    val width = if w < 8 then 8 else w
+    val mag = f32.from_bits(r.bits() & 0x7FFFFFFF)
+    // `%e` gives `d.ddde+XX`, the exponent at least two digits; a binary32's never needs three.
+    val text = f"${mag}%.${width - 7}e"
+    val e = text.index_of("e").unwrap()
+
+    s"${if r < 0.0 then "-" else " "}${text[0..<e]}E${text[e + 1..<text.bytes.len]}"
+
+// `r`'s fixed form with `d` places, unpadded (§ 9).
+fixed(r: f32, d: int) -> string
+    val mag = f32.from_bits(r.bits() & 0x7FFFFFFF)
+
+    s"${if r < 0.0 then "-" else ""}${f"${mag}%.${d}f"}"
+
+private is_digit(c: int) -> bool = c >= int(u8('0')) && c <= int(u8('9'))
+
+impl Machine
+    // Writes `bytes` right-justified in `w`.
+    private put_padded(*self, bytes: []const u8, w: int)
+        for _ in 0..<w - int(bytes.len) do self.out.write(" ".bytes)
+
+        self.out.write(bytes)
+
+    // The next input byte without taking it: -1 at the end.
+    peek(*self) -> int
+        if self.peeked == -2
+            var one: [1]u8 = [0]
+            val got = self.input.read(one[..])
+
+            self.peeked = if got.len == 0 then -1 else int(got[0])
+
+        self.peeked
+
+    // Takes the byte `peek` answered.
+    take(*self)
+        if self.peek() != -1 then self.peeked = -2
+
+    private skip_blanks(*self)
+        loop
+            val c = self.peek()
+
+            if c != int(u8(' ')) && c != int(u8('\t')) && c != LF then break
+
+            self.take()
+
+    // Takes digits onto `into`, answering how many.
+    private digits(*self, into: *StrBuilder) -> int
+        var n = 0
+
+        while is_digit(self.peek())
+            into.push(s"${char(u32(self.peek()))}")
+            self.take()
+            n += 1
+
+        n
+
+    private read_int(*self) -> Result[unit, u8]
+        self.skip_blanks()
+
+        if self.peek() == -1 then return Err(EOF)
+
+        var neg = false
+
+        if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
+            neg = self.peek() == int(u8('-'))
+            self.take()
+
+        if !is_digit(self.peek()) then return Err(INPUT)
+
+        var v = 0
+
+        while is_digit(self.peek())
+            v = v * 10 + (self.peek() - int(u8('0')))
+
+            if v > 32768 then return Err(INPUT)
+
+            self.take()
+
+        if neg then v = -v
+
+        if v > 32767 then return Err(INPUT)
+
+        self.push(u16.wrap(v))
+        Ok(())
+    end read_int
+
+    private read_real(*self) -> Result[unit, u8]
+        self.skip_blanks()
+
+        if self.peek() == -1 then return Err(EOF)
+
+        var text = str_builder()
+
+        if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
+            text.push(s"${char(u32(self.peek()))}")
+            self.take()
+
+        if self.digits(&text) == 0 then return Err(INPUT)
+
+        if self.peek() == int(u8('.'))
+            text.push(".")
+            self.take()
+
+            if self.digits(&text) == 0 then return Err(INPUT)
+
+        if self.peek() == int(u8('e')) || self.peek() == int(u8('E'))
+            text.push("e")
+            self.take()
+
+            if self.peek() == int(u8('-')) || self.peek() == int(u8('+'))
+                text.push(s"${char(u32(self.peek()))}")
+                self.take()
+
+            if self.digits(&text) == 0 then return Err(INPUT)
+
+        parse_f32(text.finish()) match
+            Ok(x) ->
+                if !x.is_finite() then return Err(INPUT)
+
+                self.push_real(x)
+                Ok(())
+            Err(_) -> Err(INPUT)
+    end read_real
+
+    // `CSP n`.
+    service(*self, n: u8) -> Result[unit, u8]
+        if n == WRC
+            val w = self.pop_int()
+            val c: [1]u8 = [u8.wrap(self.pop())]
+
+            self.put_padded(c[..], w)
+        elif n == WRI
+            val w = self.pop_int()
+
+            self.put_padded(s"${self.pop_int()}".bytes, w)
+        elif n == WRS
+            val w = self.pop_int()
+            val len = self.pop_int()
+            val a = self.pop_addr()?
+            val shown = if w < len then (if w < 0 then 0 else w) else len
+            var bytes: Buf[u8] = buf()
+
+            for i in 0..<shown do bytes.push(self.rd8(a +% u16.wrap(i)))
+
+            self.put_padded(bytes.view(), w)
+        elif n == WRB
+            val w = self.pop_int()
+            val word = if self.pop() != 0 then "TRUE" else "FALSE"
+            val len = int(word.bytes.len)
+
+            self.put_padded(word[0..<usize(if w < len then (if w < 0 then 0 else w) else len)].bytes, w)
+        elif n == WRR
+            val w = self.pop_int()
+
+            self.out.write(floating(self.pop_real(), w).bytes)
+        elif n == WRF
+            val d = self.pop_int()
+            val w = self.pop_int()
+            val r = self.pop_real()
+
+            if d < 1 then return Err(RANGE)
+
+            self.put_padded(fixed(r, d).bytes, w)
+        elif n == WLN then self.out.write("\n".bytes)
+        elif n == RDC
+            val c = self.peek()
+
+            if c == -1 then return Err(EOF)
+
+            self.take()
+            self.push(u16(if c == LF then int(u8(' ')) else c))
+        elif n == RDI then self.read_int()?
+        elif n == RDR then self.read_real()?
+        elif n == RLN
+            while self.peek() != -1 && self.peek() != LF do self.take()
+
+            self.take()
+        elif n == SEOF then self.push_bool(self.peek() == -1)
+        elif n == SEOL then self.push_bool(self.peek() == -1 || self.peek() == LF)
+        elif n == SQT
+            val x = self.pop_real()
+
+            if x < 0.0 then return Err(REALDOMAIN)
+
+            self.push_real(x.sqrt())
+        elif n == SIN then self.push_real(f32(real(self.pop_real()).sin()))
+        elif n == COS then self.push_real(f32(real(self.pop_real()).cos()))
+        elif n == EXP then self.real_result(f32(real(self.pop_real()).exp()))?
+        elif n == LN
+            val x = self.pop_real()
+
+            if x <= 0.0 then return Err(REALDOMAIN)
+
+            self.push_real(f32(real(x).ln()))
+        elif n == ATN then self.push_real(f32(real(self.pop_real()).atan()))
+        else
+            return Err(SERVICE)
+
+        Ok(())
+    end service
+
+    // `NEW B`: a zero-filled block of B bytes, rounded up to even, from the first freed block that
+    // holds it, else from NP.
+    new_block(*self) -> Result[unit, u8]
+        val b = int(self.fetch_big()?)
+        val a = self.pop_addr()?
+
+        if b == 0 then return Err(OPCODE)
+
+        val size = (b + 1) & ~1
+        var at = -1
+
+        for i in 0..<self.free.len()
+            val f = self.free[i]
+
+            if int(f.size) >= size
+                at = int(f.addr)
+
+                if int(f.size) == size
+                    self.free.remove(i)
+                else
+                    self.free[i] = Block(f.addr +% u16(size), f.size - u16(size))
+
+                break
+
+        if at < 0
+            if int(self.np) + size > int(self.sp) - HEADROOM then return Err(HEAP)
+
+            at = int(self.np)
+            self.np = u16(int(self.np) + size)
+
+        for i in 0..<size do self.wr8(u16(at + i), 0)
+
+        self.live.put(at, size)
+        self.wr16(a, u16(at))
+        Ok(())
+    end new_block
+
+    // `DSP B`: the block goes back; one at the top of the heap lowers NP, taking any freed block that
+    // then ends at NP with it.
+    dispose(*self) -> Result[unit, u8]
+        val b = int(self.fetch_big()?)
+        val a = self.pop_addr()?
+        val p = int(self.rd16(a))
+
+        if p == 0 then return Err(NIL)
+
+        val size = self.live.get(p) match
+            Some(s) -> s
+            None -> return Err(DISPOSE)
+
+        if size != (b + 1) & ~1 then return Err(DISPOSE)
+
+        self.live.remove(p)
+        self.free.push(Block(u16(p), u16(size)))
+
+        var shrunk = true
+
+        while shrunk
+            shrunk = false
+
+            for i in 0..<self.free.len()
+                val f = self.free[i]
+
+                if int(f.addr) + int(f.size) == int(self.np)
+                    self.np = f.addr
+                    self.free.remove(i)
+                    shrunk = true
+                    break
+
+        self.wr16(a, 0)
+        Ok(())
+    end dispose
+end Machine

@@ -1,0 +1,7 @@
+; case 9 of 0, 1: … end — no label matches.
+.proc main 1 0 0
+    LDCB 9
+    XJP 0 1 a b
+a:
+b:
+    RET 0

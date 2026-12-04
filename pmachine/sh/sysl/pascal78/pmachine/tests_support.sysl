@@ -1,0 +1,71 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// What the opcode tests are written with: a program body as p-code text, its lines separated by
+// " | ", run as the program block's body with 32 bytes of locals (offsets 8..39), and the run's
+// stack, output and trap read back.
+
+import pcode.sh.sysl.pascal78.pcode.trap_name
+
+// The body `b`, " | " for each line break.
+text(b: string) -> string = b.replace_all(" | ", "\n")
+
+// The run of the program block `body` (then `RET 0`) over `input`; an assembly error fails the test.
+ran_in(body: string, input: string) -> Run
+    val src = s".proc main 1 0 32\n${text(body)}\nRET 0\n"
+
+    run_source(src, input.bytes, 100_000) match
+        Ok(r) -> r
+        Err(e) -> panic(s"the program did not assemble: $e")
+
+ran(body: string) -> Run = ran_in(body, "")
+
+// The run of a whole source `src`.
+ran_src(src: string, input: string) -> Run
+    run_source(text(src), input.bytes, 1_000_000) match
+        Ok(r) -> r
+        Err(e) -> panic(s"the program did not assemble: $e")
+
+// What a run shows: its output, then `!` and the trap's name if one ended it, or `!LIMIT`.
+shown(r: Run) -> string = r.outcome match
+    Halted -> r.output
+    Trapped(t) -> s"${r.output}!${trap_name(t.reason)}"
+    Limit -> s"${r.output}!LIMIT"
+
+// What `body` shows.
+shows(body: string) -> string = shown(ran(body))
+
+// The word `k` words below the top of the stack the body left (0 the top), signed; the run must halt.
+word(r: Run, k: usize) -> int
+    assert_eq(shown(r), r.output)
+
+    int(i16.wrap(u16(r.top[2 * k]) | (u16(r.top[2 * k + 1]) << 8)))
+
+// The top word `body` leaves.
+top(body: string) -> int = word(ran(body), 0)
+
+// The real at byte `at` of the stack the run left.
+real_at(r: Run, at: usize) -> f32
+    assert_eq(shown(r), r.output)
+
+    var bits: u32 = 0
+
+    for k in 0..<4 do bits |= u32(r.top[at + k]) << u32(8 * k)
+
+    f32.from_bits(bits)
+
+// The real `body` leaves on top.
+top_real(body: string) -> f32 = real_at(ran(body), 0)
+
+// The set `body` leaves on top, as its elements.
+top_set(body: string) -> string
+    val r = ran(body)
+
+    assert_eq(shown(r), r.output)
+
+    var out = ""
+
+    for e in 0..<256
+        if r.top[e / 8] & (u8(1) << u8(e % 8)) != 0 then out = out + (if out == "" then s"$e" else s" $e")
+
+    out

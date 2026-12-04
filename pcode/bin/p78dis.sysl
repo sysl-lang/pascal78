@@ -1,0 +1,20 @@
+// `p78dis in.p78`: print a code file as p-code assembler text, which `p78as` reads back.
+
+import sysl.fs.read_bytes
+import sh.sysl.pascal78.pcode.{disassemble, read}
+
+private fail(message: string) -> never
+    eprints(s"p78dis: ${message}\n")
+    exit(1)
+
+main(args: []string)
+    if args.len != 2 then fail("usage: p78dis <in.p78>")
+
+    val bytes = read_bytes(args[1]) match
+        Ok(b) -> b
+        Err(e) -> fail(s"cannot read '${args[1]}': $e")
+    val file = read(bytes.view()) match
+        Ok(f) -> f
+        Err(e) -> fail(s"${args[1]}: $e")
+
+    prints(disassemble(file))

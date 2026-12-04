@@ -1,0 +1,39 @@
+; A case statement through XJP: for i := 0 to 4, zero, odd or even.
+.const zero "zero"
+.const odd "odd"
+.const even "even"
+.proc main 1 0 2
+    LDCB 0
+    STL 8
+loop:
+    LDL 8
+    LDCB 4
+    LEQI
+    FJP done
+    LDL 8
+    XJP 0 4 z o e o e
+z:
+    LCA zero
+    LDCB 4
+    LDCB 5
+    CSP WRS
+    UJP next
+o:
+    LCA odd
+    LDCB 3
+    LDCB 5
+    CSP WRS
+    UJP next
+e:
+    LCA even
+    LDCB 4
+    LDCB 5
+    CSP WRS
+next:
+    LDL 8
+    INCI 1
+    STL 8
+    UJP loop
+done:
+    CSP WLN
+    RET 0

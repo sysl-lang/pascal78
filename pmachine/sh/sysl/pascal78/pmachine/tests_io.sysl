@@ -1,0 +1,80 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The console services (`docs/pcode.md` § 9): writes with their widths, and reads of characters,
+// integers and reals with the line ends, the end of input and the bad numbers.
+
+@test
+io_writes_right_justify_in_their_width()
+    assert_eq(shows("LDCB 'x' | LDCB 1 | CSP WRC"), "x")
+    assert_eq(shows("LDCB 'x' | LDCB 3 | CSP WRC"), "  x")
+    assert_eq(shows("LDCB 'x' | LDCI -5 | CSP WRC"), "x")
+    assert_eq(shows("LDCI -32768 | LDCB 0 | CSP WRI"), "-32768")
+    assert_eq(shows("LDCI -32768 | LDCB 8 | CSP WRI"), "  -32768")
+    assert_eq(shows("LDCI 42 | LDCB 1 | CSP WRI"), "42")
+    assert_eq(shows("LDCB 1 | LDCB 6 | CSP WRB"), "  TRUE")
+    assert_eq(shows("LDCB 0 | LDCB 5 | CSP WRB"), "FALSE")
+    assert_eq(shows("LDCB 0 | LDCB 2 | CSP WRB"), "FA")
+    assert_eq(shows("CSP WLN | CSP WLN"), "\n\n")
+
+@test
+io_a_string_is_cut_to_a_narrower_width()
+    val pool = ".const s \"Pascal\" | "
+
+    assert_eq(shows(s"${pool}LCA s | LDCB 6 | LDCB 6 | CSP WRS"), "Pascal")
+    assert_eq(shows(s"${pool}LCA s | LDCB 6 | LDCB 8 | CSP WRS"), "  Pascal")
+    assert_eq(shows(s"${pool}LCA s | LDCB 6 | LDCB 3 | CSP WRS"), "Pas")
+    assert_eq(shows(s"${pool}LCA s | LDCB 6 | LDCB 0 | CSP WRS"), "")
+    assert_eq(shows(s"${pool}LCA s | LDCB 6 | LDCI -1 | CSP WRS"), "")
+
+// What reading `ops` (services, each pushing a value that is then written) from `input` shows.
+private reads(ops: string, input: string) -> string = shown(ran_in(ops, input))
+
+@test
+io_characters_read_a_line_end_as_a_space()
+    val c = "CSP RDC | LDCB 1 | CSP WRC"
+
+    assert_eq(reads(s"$c | $c | $c | $c", "ab\nc"), "ab c")
+    assert_eq(reads(s"$c | $c", "a"), "a!EOF")
+
+@test
+io_eof_and_eoln()
+    val state = "CSP EOF | LDCB 1 | CSP WRB | CSP EOL | LDCB 1 | CSP WRB"
+
+    assert_eq(reads(state, ""), "TT")
+    assert_eq(reads(state, "\n"), "FT")
+    assert_eq(reads(state, "x"), "FF")
+    assert_eq(reads(s"CSP RDC | DRP | $state", "x\n"), "FT")
+
+@test
+io_integers_skip_blanks_and_stop_at_a_non_digit()
+    val i = "CSP RDI | LDCB 0 | CSP WRI | LDCB ',' | LDCB 1 | CSP WRC"
+
+    assert_eq(reads(s"$i | $i | $i", "  -12\n\t+7 32767"), "-12,7,32767,")
+    assert_eq(reads(s"$i | CSP RDC | LDCB 1 | CSP WRC", "5x"), "5,x")
+    assert_eq(reads(i, "-32768"), "-32768,")
+    assert_eq(reads(i, "32768"), "!INPUT")
+    assert_eq(reads(i, "-32769"), "!INPUT")
+    assert_eq(reads(i, "x"), "!INPUT")
+    assert_eq(reads(i, "-"), "!INPUT")
+    assert_eq(reads(i, "  \n "), "!EOF")
+
+@test
+io_reals_read_to_the_nearest_binary32()
+    assert_eq(real_at(ran_in("CSP RDR", " 3.25"), 0).bits(), 0x40500000)
+    assert_eq(real_at(ran_in("CSP RDR", "-1e3"), 0).bits(), 0xC47A0000)
+    assert_eq(real_at(ran_in("CSP RDR", "0.1"), 0).bits(), 0x3DCCCCCD)
+    assert_eq(real_at(ran_in("CSP RDR", "1E-45"), 0).bits(), 0x00000001)
+    assert_eq(real_at(ran_in("CSP RDR", "7"), 0).bits(), 0x40E00000)
+    assert_eq(reads("CSP RDR", ".5"), "!INPUT")
+    assert_eq(reads("CSP RDR", "5."), "!INPUT")
+    assert_eq(reads("CSP RDR", "5e"), "!INPUT")
+    assert_eq(reads("CSP RDR", "1e39"), "!INPUT")
+    assert_eq(reads("CSP RDR", ""), "!EOF")
+
+@test
+io_readln_skips_past_the_line_end()
+    val c = "CSP RDC | LDCB 1 | CSP WRC"
+
+    assert_eq(reads(s"$c | CSP RLN | $c", "abc\ndef"), "ad")
+    assert_eq(reads(s"CSP RLN | CSP RLN | CSP EOF | LDCB 1 | CSP WRB", "abc"), "T")

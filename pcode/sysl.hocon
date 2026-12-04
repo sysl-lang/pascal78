@@ -1,0 +1,16 @@
+// The p-code as data and text (`docs/pcode.md`): the opcode, service and trap tables, the code file's
+// writer and reader, the assembler (text to a code file) and the disassembler (back). Module
+// `sh.sysl.pascal78.pcode`. Its commands are `bin/p78as.sysl` (`p78as in.pa [-o out.p78]`) and
+// `bin/p78dis.sysl` (`p78dis in.p78`).
+
+package {
+  name    = "pcode"
+  version = "0.1.0"
+  sysl    = "0.14.10"
+}
+
+// **`heap`** for the code file's buffers and the assembler's tables; **`os`** for the commands' files.
+requires {
+  heap = true
+  os   = true
+}

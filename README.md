@@ -5,11 +5,10 @@ defines it — the 1978 language, not a modern or Object Pascal — compiled to 
 p-machine, for the Mac and for the Bitty 1000, a fictional 1978 home computer with an 8-bit Bitty8
 CPU, 56 K of RAM, 8 K of ROM and 5¼" floppies.
 
-The p-machine is the UCSD p-System's, Version IV, as SofTech's *p-System Internal Architecture
-Reference Manual* (1983) specifies it: its instruction set, activation records, faults, code file
-and segment dictionary. [`docs/pcode.md`](docs/pcode.md) is this project's account of that machine,
-with the manual's page for every instruction and every choice the manual leaves open (byte sex
-among them) made and written down.
+The p-machine is in the spirit of the UCSD p-System's — a byte-coded stack machine with swappable
+code segments — but its instruction set, frames and code file are this project's own, sized for an
+8-bit machine with 56 K: [`docs/pcode.md`](docs/pcode.md) specifies it, precisely enough that two
+independent interpreters agree bit for bit.
 
 ## The plan
 

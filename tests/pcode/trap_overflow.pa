@@ -1,0 +1,13 @@
+; i := 1; repeat write(i:6); i := i * 2 until false — the doubling past 16384 overflows.
+.proc main 1 0 2
+    LDCB 1
+    STL 8
+loop:
+    LDL 8
+    LDCB 6
+    CSP WRI
+    LDL 8
+    LDCB 2
+    MPI
+    STL 8
+    UJP loop

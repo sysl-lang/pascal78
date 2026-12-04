@@ -1,0 +1,103 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The constants, the stack words, and the integer and boolean opcodes (`docs/pcode.md` § 6) at their
+// edges: −32768, 32767, overflow, division by zero, and ISO's `mod`.
+
+@test
+int_constants_push_their_values()
+    assert_eq(top("LDCN"), 0)
+    assert_eq(top("LDCB 0"), 0)
+    assert_eq(top("LDCB 255"), 255)
+    assert_eq(top("LDCI -32768"), -32768)
+    assert_eq(top("LDCI 32767"), 32767)
+    assert_eq(top("LDCI 65535"), -1)
+    assert_eq(top("LDCI 'A'"), 65)
+
+@test
+int_dup_and_drp_move_the_top_word()
+    val r = ran("LDCB 1 | LDCB 2 | DUP")
+
+    assert_eq(word(r, 0), 2)
+    assert_eq(word(r, 1), 2)
+    assert_eq(word(r, 2), 1)
+    assert_eq(top("LDCB 1 | LDCB 2 | DRP"), 1)
+
+@test
+int_add_and_subtract_at_the_edges()
+    assert_eq(top("LDCI 3 | LDCI 4 | ADI"), 7)
+    assert_eq(top("LDCI 32766 | LDCB 1 | ADI"), 32767)
+    assert_eq(shows("LDCI 32767 | LDCB 1 | ADI"), "!OVERFLOW")
+    assert_eq(top("LDCI -32767 | LDCB 1 | SBI"), -32768)
+    assert_eq(shows("LDCI -32768 | LDCB 1 | SBI"), "!OVERFLOW")
+    assert_eq(shows("LDCI -32768 | LDCI -1 | ADI"), "!OVERFLOW")
+    assert_eq(top("LDCI 5 | LDCI 9 | SBI"), -4)
+
+@test
+int_multiply_at_the_edges()
+    assert_eq(top("LDCI -6 | LDCI 7 | MPI"), -42)
+    assert_eq(top("LDCI -16384 | LDCI 2 | MPI"), -32768)
+    assert_eq(shows("LDCI 16384 | LDCI 2 | MPI"), "!OVERFLOW")
+    assert_eq(shows("LDCI 256 | LDCI 256 | MPI"), "!OVERFLOW")
+    assert_eq(shows("LDCI -32768 | LDCI -1 | MPI"), "!OVERFLOW")
+
+@test
+int_div_truncates_toward_zero()
+    assert_eq(top("LDCI 7 | LDCI 2 | DVI"), 3)
+    assert_eq(top("LDCI -7 | LDCI 2 | DVI"), -3)
+    assert_eq(top("LDCI 7 | LDCI -2 | DVI"), -3)
+    assert_eq(top("LDCI -7 | LDCI -2 | DVI"), 3)
+    assert_eq(top("LDCI -32768 | LDCI 1 | DVI"), -32768)
+    assert_eq(shows("LDCI -32768 | LDCI -1 | DVI"), "!OVERFLOW")
+    assert_eq(shows("LDCI 5 | LDCI 0 | DVI"), "!DIVZERO")
+
+@test
+int_mod_is_isos()
+    assert_eq(top("LDCI 7 | LDCI 3 | MODI"), 1)
+    assert_eq(top("LDCI -7 | LDCI 3 | MODI"), 2)
+    assert_eq(top("LDCI -6 | LDCI 3 | MODI"), 0)
+    assert_eq(top("LDCI -32768 | LDCI 32767 | MODI"), 32766)
+    assert_eq(top("LDCI 32767 | LDCI 32767 | MODI"), 0)
+    assert_eq(shows("LDCI 7 | LDCI 0 | MODI"), "!DIVZERO")
+    assert_eq(shows("LDCI 7 | LDCI -3 | MODI"), "!MODULUS")
+
+@test
+int_unary_operations_at_the_edges()
+    assert_eq(top("LDCI 5 | NGI"), -5)
+    assert_eq(top("LDCI -32767 | NGI"), 32767)
+    assert_eq(shows("LDCI -32768 | NGI"), "!OVERFLOW")
+    assert_eq(top("LDCI -5 | ABI"), 5)
+    assert_eq(top("LDCI 5 | ABI"), 5)
+    assert_eq(shows("LDCI -32768 | ABI"), "!OVERFLOW")
+    assert_eq(top("LDCI -181 | SQI"), 32761)
+    assert_eq(shows("LDCI 182 | SQI"), "!OVERFLOW")
+    assert_eq(top("LDCI -3 | ODD"), 1)
+    assert_eq(top("LDCI -32768 | ODD"), 0)
+    assert_eq(top("LDCI 32766 | INCI 1"), 32767)
+    assert_eq(shows("LDCI 32767 | INCI 1"), "!OVERFLOW")
+    assert_eq(top("LDCI 0 | INCI 300"), 300)
+    assert_eq(top("LDCI -32767 | DECI 1"), -32768)
+    assert_eq(shows("LDCI -32768 | DECI 1"), "!OVERFLOW")
+
+@test
+int_comparisons_are_signed()
+    val ops = ["EQUI", "NEQI", "LESI", "LEQI", "GRTI", "GEQI"]
+    // For each pair, the six answers in the order above.
+    val pairs = [("-1", "1", "011100"), ("1", "-1", "010011"), ("5", "5", "100101"), ("-32768", "32767", "011100")]
+
+    for (a, b, want) in pairs
+        var got = ""
+
+        for op in ops do got = got + s"${top(s"LDCI $a | LDCI $b | $op")}"
+
+        assert_eq(s"$a $b $got", s"$a $b $want")
+
+@test
+int_booleans_and_or_not()
+    assert_eq(top("LDCB 1 | LDCB 0 | AND"), 0)
+    assert_eq(top("LDCB 1 | LDCB 1 | AND"), 1)
+    assert_eq(top("LDCB 1 | LDCB 0 | IOR"), 1)
+    assert_eq(top("LDCB 0 | LDCB 0 | IOR"), 0)
+    assert_eq(top("LDCB 1 | NOT"), 0)
+    assert_eq(top("LDCB 0 | NOT"), 1)
+    assert_eq(top("LDCI 0x0F0F | LDCI 0x00FF | AND"), 0x000F)

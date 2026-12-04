@@ -1,0 +1,204 @@
+module sh.sysl.pascal78.pcode
+@tests
+
+// The code file written and read, the assembler's encodings and refusals, and the disassembler's round
+// trip over every conformance program and a program using every opcode (`docs/pcode.md` §§ 4, 8).
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8_lossy, str_builder}
+
+val PROGRAMS = embed_dir("../../../../../tests/pcode")
+
+// `src` with " | " for each line break, assembled; a refusal fails the test.
+private asm(src: string) -> CodeFile = assemble(src.replace_all(" | ", "\n")) match
+    Ok(f) -> f
+    Err(e) -> panic(s"refused: $e")
+
+// Why `src` is refused.
+private refusal(src: string) -> string = assemble(src.replace_all(" | ", "\n")) match
+    Ok(_) -> "accepted"
+    Err(e) -> s"$e"
+
+private hex(b: []const u8) -> string
+    var s = str_builder()
+
+    for i in 0..<b.len
+        if i > 0 then s.push(" ")
+
+        s.push(f"${b[i]}%02X")
+
+    s.finish()
+
+// The code bytes of the one procedure `body`.
+private code(body: string) -> string = hex(asm(s".proc main 1 0 0 | $body").segments[0].code.view())
+
+@test
+pco_a_code_file_is_its_header_directory_and_records()
+    val f = asm(".const s \"AB\" | .proc main 1 0 4 | RET 0 | .proc p 2 6 2 | RET 1")
+
+    assert_eq(hex(write(f).view()), "50 37 38 01 01 00 01 00 14 00 1C 00 4D 41 49 4E 20 20 20 20 "
+        + "04 00 02 00 02 00 00 00 01 00 00 00 04 00 02 00 02 00 06 00 02 00 7D 00 7D 01 41 42")
+
+@test
+pco_read_inverts_write()
+    val f = asm(".segment ONE | .const s \"hello\" | .proc main 1 0 4 | CXP TWO q | RET 0 | .segment TWO | .proc q 2 0 0 | LCA 0 | RET 0 | .entry q2 | .proc q2 1 0 0 | RET 0")
+    val back = read(write(f).view()).unwrap()
+
+    assert_eq(back.segments.len(), 2)
+    assert_eq(back.segments[0].name, "ONE")
+    assert_eq(back.segments[1].name, "TWO")
+    assert_eq(back.entry_seg, 1)
+    assert_eq(back.entry_proc, 2)
+    assert_eq(back.segments[1].procs[1], Proc(4, 1, 0, 0))
+    assert_eq(hex(write(back).view()), hex(write(f).view()))
+
+// `b` with byte `at` set to `v`.
+private patched(b: Buf[u8], at: usize, v: u8) -> Buf[u8]
+    val c = b.copy()
+
+    c[at] = v
+    c
+
+@test
+pco_read_refuses_a_malformed_file()
+    val good = write(asm(".proc main 1 0 0 | RET 0 | .proc p 2 2 0 | RET 0"))
+
+    assert(read(good.view()).is_ok())
+    assert_eq(read(good.view()[0..<7]).unwrap_err(), "the file is shorter than its header")
+    assert_eq(read(patched(good, 0, 0x51).view()).unwrap_err(), "the file does not start with the p-code magic \"P78\" 0x01")
+    assert_eq(read(patched(good, 3, 0x02).view()).unwrap_err(), "the file does not start with the p-code magic \"P78\" 0x01")
+    assert_eq(read(patched(good, 4, 0).view()).unwrap_err(), "the file has no segments")
+    assert_eq(read(good.view()[0..<19]).unwrap_err(), "the segment directory runs past the end of the file")
+    assert_eq(read(patched(good, 7, 1).view()).unwrap_err(), "a reserved header byte is not zero")
+    assert_eq(read(patched(good, 5, 1).view()).unwrap_err(), "the entry segment 1 does not exist")
+    assert_eq(read(patched(good, 6, 3).view()).unwrap_err(), "the entry procedure 3 does not exist")
+    assert_eq(read(patched(good, 6, 0).view()).unwrap_err(), "the entry procedure 0 does not exist")
+    assert_eq(read(patched(good, 6, 2).view()).unwrap_err(), "the entry procedure is not at level 1 with no parameters")
+    // The record: C at 20, the procedure table from 26.
+    assert_eq(read(patched(good, 22, 1).view()).unwrap_err(), "segment 'MAIN': its length is not 6 + 8m + C + K")
+    assert_eq(read(patched(good, 25, 1).view()).unwrap_err(), "segment 'MAIN': a reserved byte is not zero")
+    assert_eq(read(patched(good, 26, 4).view()).unwrap_err(), "segment 'MAIN': procedure 1's entry is past the code")
+    assert_eq(read(patched(good, 28, 0).view()).unwrap_err(), "segment 'MAIN': procedure 1 is at level 0")
+    assert_eq(read(patched(good, 29, 9).view()).unwrap_err(), "segment 'MAIN': procedure 1's reserved byte is not zero")
+    assert_eq(read(patched(good, 10, 0xFF).view()).unwrap_err(), "segment 'MAIN' runs past the end of the file")
+
+@test
+pco_every_operand_form_encodes()
+    assert_eq(code("NOP | LDCB 255 | LDCI -2 | LDCI 0x1234"), "00 02 FF 03 FE FF 03 34 12")
+    assert_eq(code("LDCR 1.5 | LDCR 0x3F800000"), "04 00 00 C0 3F 04 00 00 80 3F")
+    assert_eq(code("LDL 127 | LDL 128 | LDL 32767"), "08 7F 08 80 80 08 FF FF")
+    assert_eq(code("LDI 3 200"), "0E 03 80 C8")
+    assert_eq(code("CHK -1 10"), "1E FF FF 0A 00")
+    assert_eq(code("CXP 0 1 | CALL main | LPA main | CSP WRI | CSP 7 | TRP CASE | TRP 99"), "79 00 01 78 01 7A 01 88 01 88 07 89 07 89 63")
+    assert_eq(code("x: | UJP x | FJP y | y: | UJP @0x10"), "70 FD FF 71 00 00 70 07 00")
+    assert_eq(code("LJP 2 x | x: | LJP 1 @300"), "73 02 04 00 73 01 2C 01")
+    assert_eq(code("XJP -1 1 a b a | a: | b: | NOP"), "72 FF FF 01 00 00 00 00 00 00 00 00")
+    assert_eq(code("XJP 0 1 a b | a: | NOP | b:"), "72 00 00 01 00 00 00 01 00 00")
+    assert_eq(code(".byte 0xFF 1 | ldcb 'A'"), "FF 01 02 41")
+
+@test
+pco_the_pool_takes_every_kind_of_constant()
+    val f = asm(".const s \"a\\\"b\\n\" | .const b bytes 1 255 | .const w words -1 0x1234 | .const r real 1.0 | .const z set 0 9 250..251 | .proc main 1 0 0 | LCA w+2 | RET 0")
+    val pool = f.segments[0].pool.view()
+
+    assert_eq(hex(pool[0..<12]), "61 22 62 0A 01 FF FF FF 34 12 00 00")
+    assert_eq(hex(pool[12..<14]), "80 3F")
+    assert_eq(hex(pool[14..<16]), "01 02")
+    assert_eq(hex(pool[45..<46]), "0C")
+    assert_eq(pool.len, 46)
+    assert_eq(hex(f.segments[0].code.view()), "05 08 7D 00")
+
+@test
+pco_the_assembler_refuses_with_the_line()
+    assert_eq(refusal(".proc main 1 0 0 | FOO"), "line 2: unknown opcode 'FOO'")
+    assert_eq(refusal(".proc main 1 0 0 | ADI 1"), "line 2: ADI takes 0 operands")
+    assert_eq(refusal(".proc main 1 0 0 | LDCB"), "line 2: LDCB takes 1 operand")
+    assert_eq(refusal(".proc main 1 0 0 | LDCB 256"), "line 2: a byte operand 256 is outside 0..255")
+    assert_eq(refusal(".proc main 1 0 0 | LDL 32768"), "line 2: a big operand 32768 is outside 0..32767")
+    assert_eq(refusal(".proc main 1 0 0 | LDCI 65536"), "line 2: a word 65536 is outside -32768..65535")
+    assert_eq(refusal(".proc main 1 0 0 | UJP nowhere"), "line 2: there is no label 'nowhere'")
+    assert_eq(refusal(".proc main 1 0 0 | x: | x:"), "line 3: label 'x' is defined twice")
+    assert_eq(refusal(".proc main 1 0 0 | XJP 0 2 a b | a: | b:"), "line 2: XJP 0..2 takes 3 labels")
+    assert_eq(refusal(".proc main 1 0 0 | XJP 2 0 a b c"), "line 2: XJP's hi is below its lo")
+    assert_eq(refusal(".proc main 1 0 0 | CALL nobody"), "line 2: there is no procedure 'nobody' in segment 'MAIN'")
+    assert_eq(refusal("NOP"), "line 1: an instruction comes before the first .proc")
+    assert_eq(refusal(".proc main 1 0 0 | .proc main 1 0 0"), "line 2: procedure 'main' is defined twice")
+    assert_eq(refusal(".proc main 0 0 0"), "line 1: a level 0 is outside 1..255")
+    assert_eq(refusal(".segment ABCDEFGHI"), "line 1: a segment name is at most eight characters")
+    assert_eq(refusal(".segment A | .proc m 1 0 0 | .segment A"), "line 3: segment 'A' is defined twice")
+    assert_eq(refusal(".entry nobody | .proc main 1 0 0"), "line 1: there is no procedure 'nobody' to enter")
+    assert_eq(refusal(".const s \"open"), "line 1: a string is not closed")
+    assert_eq(refusal(".const s things 1"), "line 1: unknown constant kind 'things'")
+    assert_eq(refusal(".proc main 1 0 0 | LDCR many"), "line 2: 'many' is not a real")
+    assert_eq(refusal(".proc main 1 0 0 | .frob"), "line 2: unknown directive '.frob'")
+    assert_eq(refusal(""), "line 0: there is no procedure to enter")
+
+// The text of `f` disassembled, reassembled, written: it must be `f`'s bytes.
+private round_trips(name: string, f: CodeFile)
+    val text = disassemble(f)
+    val again = assemble(text) match
+        Ok(g) -> g
+        Err(e) -> panic(s"$name: the disassembly does not assemble: $e\n$text")
+
+    assert_eq(s"$name: ${hex(write(again).view())}", s"$name: ${hex(write(f).view())}")
+
+@test
+pco_every_conformance_program_round_trips()
+    var n = 0
+
+    for p in PROGRAMS
+        if !p.path.ends_with(".pa") then continue
+
+        round_trips(p.path, assemble(from_utf8_lossy(p.bytes)).unwrap())
+        n += 1
+
+    assert_eq(n, 18)
+
+// One instruction of every opcode, with operands each form accepts.
+private all_opcodes() -> string
+    var s = str_builder()
+
+    s.push(".segment MAIN | .const k \"abc\" | .proc main 1 0 0 | top:")
+
+    for o in OPS
+        val operands = o.form match
+            Plain -> ""
+            Byte -> " 3"
+            Big -> " 200"
+            Word -> " -5"
+            Real -> " 0x3FC00000"
+            Jump -> " top"
+            ByteBig -> " 2 9"
+            ByteByte -> " OTHER p1"
+            WordWord -> " -3 3"
+            ByteWord -> " 1 top"
+            Case -> " 1 3 top top end"
+
+        s.push(s" | ${o.name}$operands")
+
+    s.push(" | end: | LCA k+2 | .byte 0xFE | .segment OTHER | .proc p1 2 0 0 | RET 0")
+    s.finish().replace_all(" | ", "\n")
+
+@test
+pco_a_program_of_every_opcode_round_trips()
+    val f = assemble(all_opcodes()).unwrap()
+
+    round_trips("all opcodes", f)
+    assert_eq(OPS.len, 97)
+
+    var codes = 0
+
+    for o in OPS
+        assert_eq(op_info(o.code).unwrap().name, o.name)
+        assert_eq(op_named(o.name).unwrap().code, o.code)
+        codes += 1
+
+    assert_eq(codes, 97)
+    assert(op_info(0xFF).is_none())
+    assert(op_named("BOGUS").is_none())
+
+@test
+pco_the_disassembly_reads_as_assembly()
+    val f = asm(".const s \"hi\" | .proc main 1 0 2 | LCA s+1 | x: | FJP x | CSP WRI | TRP NIL | XJP 0 0 x | CXP MAIN main | .byte 0xFE")
+
+    assert_eq(disassemble(f), ".segment MAIN\n.entry p1\n.const pool bytes 104 105\n.proc p1 1 0 2\n    LCA pool+1\nL0002:\n    FJP L0002\n    CSP WRI\n    TRP NIL\n    XJP 0 0 L0002\n    CXP MAIN p1\n    .byte 0xFE\n")

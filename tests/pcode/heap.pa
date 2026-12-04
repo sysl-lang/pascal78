@@ -1,0 +1,45 @@
+; A linked list on the heap: five records (value, next) pushed on the front, walked, and disposed.
+.proc main 1 0 6            ; head at 8, p at 10, i at 12
+    LDCB 1
+    STL 12
+build:                      ; for i := 1 to 5: new(p); p^.value := i * i; p^.next := head; head := p
+    LDL 12
+    LDCB 5
+    LEQI
+    FJP walk
+    LLA 10
+    NEW 4
+    LDL 10
+    LDL 12
+    SQI
+    STO
+    LDL 10
+    INCA 2
+    LDL 8
+    STO
+    LDL 10
+    STL 8
+    LDL 12
+    INCI 1
+    STL 12
+    UJP build
+walk:                       ; while head <> nil: write(head^.value:4); p := head; head := p^.next; dispose(p)
+    LDL 8
+    LDCN
+    NEQI
+    FJP done
+    LDL 8
+    IND 0
+    LDCB 4
+    CSP WRI
+    LDL 8
+    STL 10
+    LDL 8
+    IND 2
+    STL 8
+    LLA 10
+    DSP 4
+    UJP walk
+done:
+    CSP WLN
+    RET 0

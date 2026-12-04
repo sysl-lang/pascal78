@@ -1,0 +1,10 @@
+; Hello, world: a string constant written with WRS and a line end.
+.segment MAIN
+.const hello "Hello, world!"
+.proc main 1 0 0
+    LCA hello
+    LDCB 13
+    LDCB 13
+    CSP WRS
+    CSP WLN
+    RET 0

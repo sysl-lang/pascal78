@@ -1,0 +1,17 @@
+; a[i] := 0 with i = 11, for a: array [1..10] of integer: the index check traps after the output
+; before it.
+.const msg "before"
+.proc main 1 0 22           ; a at 8
+    LCA msg
+    LDCB 6
+    LDCB 6
+    CSP WRS
+    CSP WLN
+    LLA 8
+    LDCB 11
+    CHK 1 10
+    DECI 1
+    IXA 2
+    LDCB 0
+    STO
+    RET 0
