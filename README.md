@@ -86,7 +86,10 @@ real 13 (`-1.234568E+03`) and a string its length, `page` writes a form feed, an
 `text` and `file of T` anywhere a variable may be, the buffer variable `f^`, `get`, `put`, `reset`,
 `rewrite`, `eof`, `eoln`, and `read`, `write`, `readln`, `writeln` and `page` on any textfile; a
 line ends with byte 10, a last line without one reads as though it had one, and a file that is not
-a program parameter is a scratch file that vanishes with its variable.
+a program parameter is a scratch file that vanishes with its variable. Two of UCSD Pascal's standard
+procedures are there as extensions a 1978 program cannot notice (it may still declare the names
+itself): `exit(name)`, which returns from the most recent activation of the program or of a
+procedure or function it is inside, and `halt`, which ends the program at once.
 
 ## The plan
 

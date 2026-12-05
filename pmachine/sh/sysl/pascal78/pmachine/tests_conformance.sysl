@@ -73,5 +73,5 @@ cnf_every_program_writes_its_output_and_files_and_traps_as_written()
 
         ran_any += 1
 
-    assert_eq(ran_any, 22)
+    assert_eq(ran_any, 24)
 end cnf_every_program_writes_its_output_and_files_and_traps_as_written

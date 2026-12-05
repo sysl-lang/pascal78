@@ -39,7 +39,7 @@ struct OpInfo
 private op(code: u8, name: string, form: Form) -> OpInfo = OpInfo(code, name, form)
 
 // Every opcode, in numeric order.
-val OPS: [97]OpInfo = [
+val OPS: [98]OpInfo = [
     op(0x00, "NOP", Plain), op(0x01, "LDCN", Plain), op(0x02, "LDCB", Byte), op(0x03, "LDCI", Word),
     op(0x04, "LDCR", Real), op(0x05, "LCA", Big), op(0x06, "DUP", Plain), op(0x07, "DRP", Plain),
     op(0x08, "LDL", Big), op(0x09, "STL", Big), op(0x0A, "LLA", Big),
@@ -65,6 +65,7 @@ val OPS: [97]OpInfo = [
     op(0x60, "EQUM", Big), op(0x61, "NEQM", Big), op(0x62, "LESM", Big), op(0x63, "LEQM", Big),
     op(0x64, "GRTM", Big), op(0x65, "GEQM", Big),
     op(0x70, "UJP", Jump), op(0x71, "FJP", Jump), op(0x72, "XJP", Case), op(0x73, "LJP", ByteWord),
+    op(0x74, "XIT", Byte),
     op(0x78, "CALL", Byte), op(0x79, "CXP", ByteByte), op(0x7A, "LPA", Byte), op(0x7B, "LXPA", ByteByte),
     op(0x7C, "CALLF", Plain), op(0x7D, "RET", Byte),
     op(0x80, "NEW", Big), op(0x81, "DSP", Big), op(0x88, "CSP", Byte), op(0x89, "TRP", Byte)]
@@ -171,6 +172,7 @@ val UJP: u8 = 0x70
 val FJP: u8 = 0x71
 val XJP: u8 = 0x72
 val LJP: u8 = 0x73
+val XIT: u8 = 0x74
 val CALL: u8 = 0x78
 val CXP: u8 = 0x79
 val LPA: u8 = 0x7A

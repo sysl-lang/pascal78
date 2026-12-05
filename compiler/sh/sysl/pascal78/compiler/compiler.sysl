@@ -28,6 +28,9 @@ val SP_GET = 10
 val SP_PUT = 11
 val SP_RESET = 12
 val SP_REWRITE = 13
+// UCSD Pascal's, extensions a 1978 program cannot tell are there (it may redeclare both names).
+val SP_EXIT = 14
+val SP_HALT = 15
 
 // The standard functions' ids.
 val SF_ABS = 1
@@ -103,6 +106,8 @@ struct Compiler
     // Pointer types whose target was not yet declared: the type, the name and where.
     pend_ptrs: Buf[Sym] = buf()
 
+    // The program's name, which `exit` takes for the program block.
+    prog_name: string = ""
     has_input: bool = false
     has_output: bool = false
     // The program parameters other than `input` and `output`: each name, with its place in `ival`.
@@ -135,7 +140,7 @@ new_compiler(toks: Buf[Token]) -> Compiler
     c.syms.push(Sym("output", SVar, ty = T_TEXT, proc = F_OUTPUT))
 
     val sps = ["read", "readln", "write", "writeln", "new", "dispose", "pack", "unpack", "page", "get", "put",
-        "reset", "rewrite"]
+        "reset", "rewrite", "exit", "halt"]
 
     for i in 0..<sps.len do c.syms.push(Sym(sps[i], SStdProc, proc = int(i) + 1))
 

@@ -93,7 +93,7 @@ private run_every(ext: string) -> int
 
 @test
 pas_every_program_writes_its_output_and_files_and_traps_as_written()
-    assert_eq(run_every(".pas"), 55)
+    assert_eq(run_every(".pas"), 59)
 
 @test
 pas_every_quiet_program_writes_its_output_and_files_and_traps_as_written()

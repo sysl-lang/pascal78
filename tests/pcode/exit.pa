@@ -1,0 +1,171 @@
+; XIT (docs/pcode.md § 3): the most recent activation of a procedure becomes the current frame, and
+; the code after the XIT returns from it. Each line of output is one case:
+;   1. p's q exits p two frames up, discarding q's evaluation stack: "pq", then main's "m";
+;   2. s exits itself with words on its evaluation stack: main's 7 below the call survives;
+;   3. function f's g stores f's result and exits f: the result, 42, lands on main's 1000;
+;   4. rec recurses to 3 and rec(2)'s leave exits the most recent rec, so 2's "-2" never shows;
+;   5. w's external file log, written and left open, is released by the exit that drops w's frame,
+;      so main can bind log again and read back what w wrote;
+;   6. deep's deep2 exits main, whose RET 0 halts: the "!" after CALL deep is never written.
+.const nlog "log"
+
+.proc main 1 0 8            ; a textfile variable at 8
+; 1
+    CALL p
+    LDCB 'm'
+    LDCB 1
+    CSP WRC
+    CSP WLN
+; 2
+    LDCB 7
+    CALL s
+    LDCB 1
+    CSP WRI
+    CSP WLN
+; 3
+    LDCI 1000
+    LDCB 5
+    CALL f
+    ADI
+    LDCB 1
+    CSP WRI
+    CSP WLN
+; 4
+    LDCB 1
+    CALL rec
+    CSP WLN
+; 5
+    CALL w
+    LLA 8
+    LCA nlog
+    LDCB 3
+    CSP FEXT
+    LLA 8
+    LDCB 0
+    CSP FRST
+    LLA 8
+    CSP FRDC
+    LDCB 1
+    CSP WRC
+    LLA 8
+    CSP FRDC
+    LDCB 1
+    CSP WRC
+    CSP WLN
+; 6
+    CALL deep
+    LDCB '!'
+    LDCB 1
+    CSP WRC
+    RET 0
+
+.proc p 2 0 0
+    LDCB 'p'
+    LDCB 1
+    CSP WRC
+    LDCI 1234
+    CALL q
+    LDCB '!'                ; not reached
+    LDCB 1
+    CSP WRC
+    RET 0
+
+.proc q 3 0 0
+    LDCB 'q'
+    LDCB 1
+    CSP WRC
+    LDCI 99
+    LDCI 98
+    XIT p
+    RET 0
+
+.proc s 2 0 0
+    LDCI 5
+    LDCI 6
+    XIT s
+    RET 0
+
+; f(n): its result at 8, n at 10.
+.proc f 2 2 2
+    LDCB 41
+    STL 8
+    CALL g
+    LDCB 0                  ; not reached
+    STL 8
+    LDL 8
+    RET 1
+
+.proc g 3 0 0
+    LDCB 42
+    STI 1 8
+    LDCI 77
+    XIT f
+    LDL 8
+    RET 1
+
+; rec(n), n at 8: writes n, recurses below 3, rec(2) calls leave, then writes -n.
+.proc rec 2 2 0
+    LDL 8
+    LDCB 3
+    CSP WRI
+    LDL 8
+    LDCB 3
+    LESI
+    FJP deeper
+    LDL 8
+    INCI 1
+    CALL rec
+deeper:
+    LDL 8
+    LDCB 2
+    EQUI
+    FJP last
+    CALL leave
+last:
+    LDL 8
+    NGI
+    LDCB 3
+    CSP WRI
+    RET 0
+
+.proc leave 3 0 0
+    XIT rec
+    RET 0
+
+; w: log at 8, bound, rewritten, "ok" written and never closed, then w2 exits w.
+.proc w 2 0 8
+    LLA 8
+    LCA nlog
+    LDCB 3
+    CSP FEXT
+    LLA 8
+    LDCB 0
+    CSP FRWR
+    LLA 8
+    LDCB 'o'
+    LDCB 1
+    CSP FWRC
+    LLA 8
+    LDCB 'k'
+    LDCB 1
+    CSP FWRC
+    CALL w2
+    RET 0
+
+.proc w2 3 0 0
+    XIT w
+    RET 0
+
+.proc deep 2 0 0
+    CALL deep2
+    RET 0
+
+.proc deep2 3 0 0
+    LDCB 'h'
+    LDCB 1
+    CSP WRC
+    CSP WLN
+    XIT main
+    RET 0
+
+.entry main

@@ -704,6 +704,19 @@ impl Machine
             self.seg = self.rd8(f +% 7)
             self.pc = t
             self.release(self.np, self.sp)?
+        elif op == pc.XIT
+            val p = self.fetch8()?
+            var f = self.mp
+
+            while self.rd8(f +% 6) != p || self.rd8(f +% 7) != self.seg
+                f = self.rd16(f +% 2)
+
+                if f == 0 then return Err(CALL)
+
+            self.mp = f
+            self.sp = f
+            self.proc = p
+            self.release(self.np, self.sp)?
         elif op == pc.CALL
             val p = self.fetch8()?
 
