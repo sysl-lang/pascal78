@@ -10,7 +10,7 @@ import sysl.fs.read_bytes
 import sysl.io.stdin
 import sysl.text.from_utf8_lossy
 import pcode.sh.sysl.pascal78.pcode.{assemble, read}
-import compiler.sh.sysl.pascal78.compiler.compile
+import compiler.sh.sysl.pascal78.compiler.{compile_with, host_files}
 import sh.sysl.pascal78.pmachine.{Halted, Limit, Trapped, host_disk, load_with}
 
 private fail(message: string) -> never
@@ -36,7 +36,7 @@ main(args: []string)
         Ok(b) -> b
         Err(e) -> fail(s"cannot read '$name': $e")
     val file = if name.ends_with(".pas") || name.ends_with(".qp")
-        compile(name, from_utf8_lossy(bytes.view())) match
+        compile_with(name, from_utf8_lossy(bytes.view()), host_files) match
             Ok(f) -> f
             Err(e) ->
                 eprints(s"$e\n")

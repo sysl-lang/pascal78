@@ -1,0 +1,17 @@
+; XIT to a procedure with no activation: p names q, which exists but is not on the dynamic chain, so
+; the walk passes the program block's frame without a match and traps CALL.
+.proc main 1 0 0
+    CALL p
+    RET 0
+
+.proc p 2 0 0
+    LDCB 'p'
+    LDCB 1
+    CSP WRC
+    XIT q
+    RET 0
+
+.proc q 2 0 0
+    RET 0
+
+.entry main

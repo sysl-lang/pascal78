@@ -9,7 +9,7 @@ impl Compiler
     // `program name (files) ; block .`
     program(*self) -> Result[unit, CError]
         self.expect("program")?
-        self.ident()?
+        self.prog_name = self.ident()?
 
         if !self.is("(")
             return fail(self.pos(), s"'(' expected${self.found()}: the program heading lists the files the program uses, as in 'program hello(output);'")

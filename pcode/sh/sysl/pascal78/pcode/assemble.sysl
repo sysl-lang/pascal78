@@ -358,7 +358,7 @@ private want(args: Buf[string], n: usize, info: OpInfo, line: int) -> Result[uni
 
 // The `ub` operand of `info`: a name where the opcode takes one, else a number.
 private byte_operand(ctx: *Ctx, seg: SegSrc, info: OpInfo, tok: string, line: int) -> Result[int, AsmError]
-    if info.code == CALL || info.code == LPA then return proc_number(seg, tok, line)
+    if info.code == CALL || info.code == LPA || info.code == XIT then return proc_number(seg, tok, line)
 
     if info.code == CSP
         service_named(tok.to_upper()) match

@@ -64,6 +64,42 @@ err_functions_assign_their_result_in_their_own_block()
     assert_eq(errs(prog("type r = record a: integer end; function f: r; begin end;", "")), "2:45: a function's result type is an ordinal, real or pointer type")
 
 @test
+err_exit_names_the_program_or_a_routine_it_is_inside()
+    val nest = "procedure p; procedure q; begin exit(p) end; begin q end;"
+
+    assert_eq(errs(prog(nest, "p")), "ok")
+    assert_eq(errs(prog("procedure p; begin exit(p) end;", "p")), "ok")
+    assert_eq(errs(prog("function f: integer; begin exit(f); f := 1 end;", "")), "ok")
+    assert_eq(errs(prog("procedure p; begin exit(t) end;", "exit(t)")), "ok")
+    assert_eq(errs(prog("procedure p; begin halt end;", "halt")), "ok")
+    // A sibling, a routine declared inside, and the outer block naming a routine are not inside.
+    assert_eq(errs(prog("procedure p; begin end; procedure q; begin exit(p) end;", "")), "2:49: exit leaves only the program or a procedure or function it is inside, and this statement is not inside 'p'")
+    assert_eq(errs(prog("procedure p; procedure q; begin end; begin exit(q) end;", "")), "2:49: exit leaves only the program or a procedure or function it is inside, and this statement is not inside 'q'")
+    assert_eq(errs(prog("procedure p; begin end;", "exit(p)")), "4:6: exit leaves only the program or a procedure or function it is inside, and this statement is not inside 'p'")
+    // Not a routine at all.
+    assert_eq(errs(prog("var i: integer;", "exit(i)")), "4:6: 'i' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("", "exit(writeln)")), "4:6: 'writeln' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("const k = 1;", "exit(k)")), "4:6: 'k' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("var r: record a: integer end;", "with r do exit(a)")), "4:16: 'a' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("procedure p(procedure z); begin exit(z) end;", "")), "2:38: 'z' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("", "exit(nowhere)")), "4:6: 'nowhere' is not declared")
+    // No argument, or not a name.
+    assert_eq(errs(prog("", "exit")), "4:1: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+    assert_eq(errs(prog("", "exit(3)")), "4:6: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)', found '3'")
+    assert_eq(errs(prog("", "exit()")), "4:6: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)', found ')'")
+    assert_eq(errs(prog("procedure p; begin end;", "exit(t, p)")), "4:7: ')' expected, found ','")
+    assert_eq(errs(prog("", "halt(0)")), "4:5: ';' or 'end' expected, found '('")
+    // A declaration of the program's name hides it from exit.
+    assert_eq(errs(prog("var t: integer;", "exit(t)")), "4:6: 't' is not the program or a procedure or function: exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'")
+
+@test
+err_exit_and_halt_are_standard_names_a_program_may_redeclare()
+    assert_eq(errs(prog("var exit, halt: integer;", "exit := 1; halt := exit")), "ok")
+    assert_eq(errs(prog("procedure exit(n: integer); begin end; procedure halt; begin end;", "exit(3); halt")), "ok")
+    assert_eq(errs(prog("procedure p; var halt: boolean; begin halt := true end;", "p; halt")), "ok")
+    assert_eq(errs(prog("var i: integer;", "i := halt")), "4:6: 'halt' is a procedure and has no value")
+
+@test
 err_goto_into_a_structured_statement_is_refused()
     assert_eq(errs(prog("label 1;", "goto 1; if true then 1: writeln")), "4:6: goto 1 jumps into a structured statement")
     assert_eq(errs(prog("label 1;", "if true then 1: writeln; goto 1")), "4:31: goto 1 jumps into a structured statement")

@@ -147,7 +147,7 @@ private inst_text(f: CodeFile, si: usize, code: []const u8, at: usize, n: usize,
         Byte ->
             val v = code[at + 1]
 
-            if (info.code == CALL || info.code == LPA) && v > 0 && usize(v) <= f.segments[si].procs.len() then return s"${info.name} p$v"
+            if (info.code == CALL || info.code == LPA || info.code == XIT) && v > 0 && usize(v) <= f.segments[si].procs.len() then return s"${info.name} p$v"
             if info.code == CSP && usize(v) < SERVICES.len && SERVICES[usize(v)] != "" then return s"CSP ${SERVICES[usize(v)]}"
             if info.code == TRP && usize(v) < TRAPS.len && TRAPS[usize(v)] != "" then return s"TRP ${TRAPS[usize(v)]}"
 

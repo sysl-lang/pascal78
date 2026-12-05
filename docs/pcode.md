@@ -119,7 +119,8 @@ above `c + 1`, traps `CALL`.
 ordinal or pointer, 2 for a real) out of the way, sets `SP ← MP + 8 + L + P` (dropping the frame and
 the arguments), restores `MP`, `PC`, `SEG` and `PROC` from the mark and the caller's mark, and pushes
 the n words back. A return whose dynamic link is 0 — from the program block — **halts** the program
-normally. A return and a non-local `goto` release the file handles of the frames they drop (§ 9).
+normally. A return, a non-local `goto` and an exit release the file handles of the frames they drop
+(§ 9).
 
 **Evaluation-stack headroom.** The call checks for 512 bytes of room beyond the frame; within one
 procedure the compiler keeps the evaluation stack under 512 bytes (16 sets). No push checks for room,
@@ -132,6 +133,17 @@ level 1 with no parameters, as a call with static link 0 and dynamic link 0.
 **A non-local `goto`** (`LJP d t`) leaves the current frame for the frame `d` static links up, F:
 `MP ← F`, `SP ← F` (that frame's evaluation stack is empty at a statement label), `PROC, SEG ← [F+6],
 [F+7]`, `PC ← t`. Every frame below F is abandoned.
+
+**An exit** (`XIT p`, UCSD's `exit(name)` and `halt`) makes the most recent activation of procedure
+`p` of the current segment the current frame, so that the code after the `XIT` can return from it.
+The frame F is found by walking the dynamic chain: F starts at MP; while `[F+6] ≠ p` or `[F+7] ≠
+SEG`, `F ← [F+2]`, and an F of 0 — the program block's frame passed without a match — traps `CALL`.
+Then `MP ← F`, `SP ← F` (F's evaluation stack is discarded), `PROC ← p`, and the handles of the frames
+dropped are released (§ 9). SEG is unchanged and PC is not: execution continues at the instruction
+after the `XIT`, in the current segment's code, with F's frame current. Every frame below F is
+abandoned. The compiler follows an `XIT` with F's own return sequence — `RET 0`, or the function's
+result loaded from F's locals and `RET 1` or `RET 2` — so a function exited this way returns its result
+as assigned so far, and an `XIT` to the program block followed by `RET 0` halts.
 
 **Variable parameters** are addresses: the caller pushes the variable's address (`LLA`, `LGA`, `LIA`,
 `IXA`, `INCA` …) and the callee reads through it (`LDL o; IND 0`). A value parameter that is an
@@ -192,7 +204,7 @@ with status 2 after a trap.
 | 13 | `INPUT` | `RDI` or `RDR` finding no number, or one out of range |
 | 14 | `EOF` | a read at the end of the input or of a file being inspected (§ 9) |
 | 15 | `OPCODE` | an undefined opcode, or an operand outside its range |
-| 16 | `CALL` | a call to a procedure or segment that does not exist, or at an impossible level |
+| 16 | `CALL` | a call to a procedure or segment that does not exist, or at an impossible level; an `XIT` to a procedure with no activation |
 | 17 | `SERVICE` | `CSP` of an undefined service |
 | 18 | `DISPOSE` | `DSP` of a pointer that is not a live heap block (where the interpreter can tell) |
 | 19 | `FILEMODE` | a file service its file's mode or kind does not allow: `get` or `read` on a file not reset, `put` or `write` on one not rewritten, `eof` or `f^` on one neither, `eoln` or a text service on a file of T, `reset` or `rewrite` of a standard file (§ 9) |
@@ -368,6 +380,7 @@ parameter is passed as its address and copied with `SAS` into the procedure's ow
 | 71 | `FJP` | J | b → | jump if b = 0 |
 | 72 | `XJP` | W W J… | i → | `case`: lo, hi (signed, lo ≤ hi, else `OPCODE`), then hi − lo + 1 J entries, each relative to the offset after the whole table; i outside lo..hi traps `CASE`, else jump by entry i − lo |
 | 73 | `LJP` | ub W | → | non-local `goto` (§ 3): F = ub ≥ 1 static links up; the target is offset W in F's segment |
+| 74 | `XIT` | ub | → | exit (§ 3): the most recent activation of procedure ub of the current segment, found on the dynamic chain (none traps `CALL`), becomes the current frame with an empty evaluation stack; execution continues at the next instruction |
 | 78 | `CALL` | ub | args → | call procedure ub of the current segment (§ 3) |
 | 79 | `CXP` | ub ub | args → | call procedure (second) of segment (first) |
 | 7A | `LPA` | ub | → sl id | push the procedure value of procedure ub of the current segment: the static link a `CALL` here would use, then SEG × 256 + ub |
@@ -538,7 +551,7 @@ to a host file is the interpreter's (§ 10). A file variable that is not a progr
 nothing of that file outlives the handle.
 
 **Release.** A handle is released — an external file's writes completed on the host, an internal file
-discarded — when the storage holding its file variable is: after `RET` or `LJP`, every handle whose
+discarded — when the storage holding its file variable is: after `RET`, `LJP` or `XIT`, every handle whose
 variable lies at or above NP and below the new SP; after `DSP`, every handle whose variable lies in
 the freed block; and every handle when the program halts or traps. A release that cannot complete an
 external file's writes traps `FILEIO` (at a halt, at the program block's `RET`).

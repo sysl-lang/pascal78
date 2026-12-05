@@ -130,6 +130,11 @@ impl Compiler
         if id == SP_PACK then return self.std_pack()
         if id == SP_UNPACK then return self.std_unpack()
         if id >= SP_DELETE then return self.string_proc(id)
+        if id == SP_EXIT then return self.std_exit(pos)
+
+        if id == SP_HALT
+            self.exit_to(0)
+            return Ok(())
 
         val name = if id == SP_RESET then "reset" elif id == SP_REWRITE then "rewrite" elif id == SP_PAGE then "page" elif id == SP_GET then "get" else "put"
         val f = self.file_param(name, id == SP_PAGE, F_OUTPUT, pos)?
@@ -171,6 +176,60 @@ impl Compiler
 
         Ok(())
     end std_proc
+
+    // `exit(name)`: the program, or a procedure or function whose block is being compiled — the
+    // current routine or one it is nested in. A declaration of the name hides the program's.
+    std_exit(*self, pos: usize) -> Result[unit, CError]
+        val usage = "exit takes the name of the program or of a procedure or function it is inside, as in 'exit(search)'"
+
+        if !self.accept("(") then return fail(pos, usage)
+
+        val t = self.tok()
+
+        if t.kind != TIdent then return fail(t.pos, s"$usage${self.found()}")
+
+        self.next()
+
+        val target = self.lookup(t.text) match
+            Some(f) ->
+                val s = self.syms[usize(f.sym)]
+
+                if f.field >= 0 || (s.kind != SProc && s.kind != SFunc) then return fail(t.pos, s"'${t.text}' is not the program or a procedure or function: $usage")
+
+                var inside = false
+
+                for a in self.active
+                    if a == s.proc then inside = true
+
+                if !inside then return fail(t.pos, s"exit leaves only the program or a procedure or function it is inside, and this statement is not inside '${t.text}'")
+
+                s.proc
+            None ->
+                if t.text != self.prog_name then return fail(t.pos, s"'${t.text}' is not declared")
+
+                0
+
+        self.expect(")")?
+        self.exit_to(target)
+        Ok(())
+    end std_exit
+
+    // Leaves the most recent activation of procedure `pi` (0 the program block): `XIT` makes its frame
+    // current, and its own return sequence follows, giving a function's result as assigned so far.
+    exit_to(*self, pi: int)
+        val pr = self.procs[usize(pi)]
+
+        self.emit(s"XIT ${pr.asm}")
+
+        if pr.result == T_REAL
+            self.emit(s"LLA ${pr.res_off}")
+            self.emit("LDM 2")
+            self.emit("RET 2")
+        elif pr.result >= 0
+            self.emit(s"LDL ${pr.res_off}")
+            self.emit("RET 1")
+        else
+            self.emit("RET 0")
 
     // `read([f,] v, …)` and `readln[([f,] v, …)]`, from `f` or input.
     std_read(*self, ln: bool, pos: usize) -> Result[unit, CError]

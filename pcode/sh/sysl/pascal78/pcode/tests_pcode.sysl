@@ -158,7 +158,7 @@ pco_every_conformance_program_round_trips()
         round_trips(p.path, assemble(from_utf8_lossy(p.bytes)).unwrap())
         n += 1
 
-    assert_eq(n, 27)
+    assert_eq(n, 29)
 
 // One instruction of every opcode, with operands each form accepts.
 private all_opcodes() -> string
@@ -190,7 +190,7 @@ pco_a_program_of_every_opcode_round_trips()
     val f = assemble(all_opcodes()).unwrap()
 
     round_trips("all opcodes", f)
-    assert_eq(OPS.len, 107)
+    assert_eq(OPS.len, 108)
 
     var codes = 0
 
@@ -199,7 +199,7 @@ pco_a_program_of_every_opcode_round_trips()
         assert_eq(op_named(o.name).unwrap().code, o.code)
         codes += 1
 
-    assert_eq(codes, 107)
+    assert_eq(codes, 108)
     assert(op_info(0xFF).is_none())
     assert(op_named("BOGUS").is_none())
 

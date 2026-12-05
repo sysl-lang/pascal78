@@ -5,12 +5,13 @@ module sh.sysl.pascal78.pmachine
 // `X.qp` in quiet syntax (`docs/quiet.md`), is compiled, run over `X.in` (or no input), and must
 // write exactly `X.out` and end with exactly the trap report in `X.trap`, or halt where there is
 // none. Its external files are `X.F` for program parameter `F` (absent: the file does not exist), and
-// each `X.F.out` is what file `F` must hold after the run (`docs/pcode.md` § 11).
+// each `X.F.out` is what file `F` must hold after the run (`docs/pcode.md` § 11). Include files are
+// `.inc`, which no program is, read from the same tree.
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.text.from_utf8_lossy
-import compiler.sh.sysl.pascal78.compiler.{compile, compile_source, compile_text, quiet_standard}
+import compiler.sh.sysl.pascal78.compiler.{compile_files, compile_text, compile_with, quiet_standard_files}
 
 val PASCAL = embed_dir("../../../../../tests/pascal")
 
@@ -20,6 +21,9 @@ private pfile(name: string) -> Option[string]
         if f.path == name then return Some(from_utf8_lossy(f.bytes))
 
     None
+
+// The include file `tests/pascal/<name>`, as a program's include directive reads it.
+private pinclude(name: string) -> Result[string, string] = pfile(name).ok_or("no such file")
 
 // The external files of `stem`'s program: `<stem>.F` as file F, for every F but the console's.
 private fixtures(stem: string) -> Map[string, Buf[u8]]
@@ -44,7 +48,7 @@ private fixtures(stem: string) -> Map[string, Buf[u8]]
 pascal_run(stem: string) -> string
     val name = if pfile(s"$stem.pas").is_some() then s"$stem.pas" else s"$stem.qp"
     val src = pfile(name).unwrap()
-    val f = compile(name, src) match
+    val f = compile_with(name, src, pinclude) match
         Ok(f) -> f
         Err(e) -> return s"compile error: $e\n"
     val r = run_with_files(f, pfile(s"$stem.in").unwrap_or("").bytes, fixtures(stem), 50_000_000) match
@@ -93,11 +97,11 @@ private run_every(ext: string) -> int
 
 @test
 pas_every_program_writes_its_output_and_files_and_traps_as_written()
-    assert_eq(run_every(".pas"), 71)
+    assert_eq(run_every(".pas"), 77)
 
 @test
 pas_every_quiet_program_writes_its_output_and_files_and_traps_as_written()
-    assert_eq(run_every(".qp"), 5)
+    assert_eq(run_every(".qp"), 6)
 
 @test
 pas_every_quiet_programs_standard_text_compiles_to_its_own_code()
@@ -107,8 +111,8 @@ pas_every_quiet_programs_standard_text_compiles_to_its_own_code()
         if !f.path.ends_with(".qp") then continue
 
         val src = from_utf8_lossy(f.bytes)
-        val quiet = compile_source(f.path, src).unwrap()
-        val text = quiet_standard(src).unwrap()
+        val quiet = compile_files(f.path, src, pinclude).unwrap()
+        val text = quiet_standard_files(f.path, src, pinclude).unwrap()
         val standard = compile_text(text) match
             Ok(t) -> t
             Err(e) -> panic(s"${f.path}: the standard text does not compile: ${e.msg} at ${e.pos}\n$text")
@@ -116,4 +120,4 @@ pas_every_quiet_programs_standard_text_compiles_to_its_own_code()
         assert_eq(s"${f.path}:\n$standard", s"${f.path}:\n$quiet")
         checked += 1
 
-    assert_eq(checked, 5)
+    assert_eq(checked, 6)

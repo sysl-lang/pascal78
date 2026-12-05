@@ -1,0 +1,216 @@
+module sh.sysl.pascal78.compiler
+
+// Include files, UCSD Pascal's extension: a comment `(*$I name*)` or `{$I name}` stands for the text
+// of the file `name`, resolved against the directory of the file holding it. Includes nest; a file
+// may not include itself, however indirectly. Every other comment, `$I+` and `$I-` (UCSD's I/O
+// checking switches) among them, stays a comment.
+//
+// The include files are spliced into one text, which the lexer reads as it reads a program with
+// none, and the splice keeps where each of its bytes came from, so an error locates in the file it
+// was found in. A program with no include files is spliced into itself, byte for byte.
+//
+// In standard Pascal an included text stands between two spaces, so it cannot run into the tokens
+// around its directive. In quiet syntax a directive stands alone on its line and the included file
+// is written at column 0: its text goes in at the indentation of the directive's line, every line of
+// it indented by that much. An included file is in the syntax of the program including it; naming a
+// `.qp` file from standard Pascal, or a `.pas` file from quiet syntax, is refused.
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_bytes
+import sysl.path.{join, normalize, parent}
+import sysl.text.from_utf8_lossy
+
+// How the compiler reads an included file: its text, given the name its directive resolves to, or
+// why it cannot be read.
+type Reader = &Fn(string) -> Result[string, string]
+
+// A reader with no files to give.
+no_files(name: string) -> Result[string, string] = Err("there are no include files here")
+
+// A reader of the host's files.
+host_files(name: string) -> Result[string, string]
+    read_bytes(name) match
+        Ok(b) -> Ok(from_utf8_lossy(b.view()))
+        Err(e) -> Err(s"$e")
+
+// A run of the spliced text and where it came from.
+struct Piece
+    // Where it starts in the spliced text.
+    at: usize
+    // The file it came from, an index into the splice's files.
+    file: usize
+    // Where it starts in that file.
+    from: usize
+    // Whether every byte of it stands for `from` alone: indentation or a space the splice adds.
+    flat: bool = false
+
+// A program's text with each include directive replaced by its file's text, and where each byte of
+// it came from; the first error found while splicing, if there was one.
+struct Spliced
+    text: string
+    // Each file's name and text; the program's is the first.
+    names: Buf[string]
+    texts: Buf[string]
+    pieces: Buf[Piece]
+    err: Option[CError] = None
+
+impl Spliced
+    // The file, and the offset in it, that offset `pos` of the spliced text came from.
+    origin(self, pos: usize) -> (usize, usize)
+        var k: usize = 0
+
+        for i in 0..<self.pieces.len()
+            if self.pieces[i].at > pos then break
+
+            k = i
+
+        val p = self.pieces[k]
+
+        (p.file, if p.flat then p.from else p.from + (pos - p.at))
+
+    // `e`, found in the spliced text, as `name:line:col: message` for the file it is in.
+    locate(self, e: CError) -> string
+        val o = self.origin(e.pos)
+
+        located(self.names[o.0], self.texts[o.0], CError(o.1, e.msg))
+
+// Builds a `Spliced`.
+private struct Splicer
+    quiet: bool
+    out: Buf[u8] = buf()
+    names: Buf[string] = buf()
+    texts: Buf[string] = buf()
+    pieces: Buf[Piece] = buf()
+    // The files being spliced, outermost first.
+    open: Buf[usize] = buf()
+
+impl Splicer
+    // An error at offset `at` of file `f`, laid down so that it locates there.
+    fail(*self, f: usize, at: usize, msg: string) -> CError
+        self.pieces.push(Piece(self.out.len(), f, at, flat = true))
+        CError(self.out.len(), msg)
+
+    // Lays down bytes `a..<b` of file `f`, `prefix` after each newline.
+    copy(*self, f: usize, a: usize, b: usize, prefix: string)
+        val text = self.texts[f].bytes
+
+        self.pieces.push(Piece(self.out.len(), f, a))
+
+        for i in a..<b
+            self.out.push(text[i])
+
+            if text[i] == u8('\n') && prefix.bytes.len > 0 && i + 1 < b
+                self.pieces.push(Piece(self.out.len(), f, i + 1, flat = true))
+                self.out.extend(prefix.bytes)
+                self.pieces.push(Piece(self.out.len(), f, i + 1))
+
+    // Lays down a space standing for offset `at` of file `f`.
+    space(*self, f: usize, at: usize)
+        self.pieces.push(Piece(self.out.len(), f, at, flat = true))
+        self.out.push(u8(' '))
+
+    // Lays down file `f`, every line after its first indented by `prefix`, splicing in the files its
+    // directives name, read with `read`.
+    file(*self, f: usize, prefix: string, read: Reader) -> Result[unit, CError]
+        val text = self.texts[f]
+        val b = text.bytes
+        val toks = lex_keeping(text, true) match
+            Ok(t) -> t
+            Err(e) -> return Err(self.fail(f, e.pos, e.msg))
+        // In quiet syntax a file's last newline ends the line of the directive including it.
+        val end = if self.quiet && f > 0 && b.len > 0 && b[b.len - 1] == u8('\n') then b.len - 1 else b.len
+        var last: usize = 0
+
+        for t in toks
+            if t.kind != TComment then continue
+
+            val inc = include_name(t.text) match
+                Some(n) -> n
+                None -> continue
+
+            self.copy(f, last, t.pos, prefix)
+
+            if inc == "" then return Err(self.fail(f, t.pos, "this include directive names no file"))
+
+            var ls = t.pos
+
+            while ls > 0 && b[ls - 1] != u8('\n') do ls -= 1
+
+            if self.quiet && !(blank(b, ls, t.pos) && blank(b, t.stop, line_end(b, t.stop)))
+                return Err(self.fail(f, t.pos, "an include directive in quiet syntax stands on a line of its own"))
+
+            if self.quiet && inc.ends_with(".pas")
+                return Err(self.fail(f, t.pos, s"a quiet-syntax program cannot include '$inc', which is standard Pascal"))
+
+            if !self.quiet && is_quiet(inc)
+                return Err(self.fail(f, t.pos, s"a standard Pascal program cannot include '$inc', which is in quiet syntax"))
+
+            val name = normalize(join(parent(self.names[f]).unwrap_or(""), inc))
+
+            for o in self.open
+                if self.names[o] == name then return Err(self.fail(f, t.pos, s"'$inc' is already being included here; includes cannot form a cycle"))
+
+            val got = read(name) match
+                Ok(s) -> s
+                Err(why) -> return Err(self.fail(f, t.pos, s"the include file '$name' cannot be read: $why"))
+            val g = self.names.len()
+
+            self.names.push(name)
+            self.texts.push(got)
+            self.open.push(g)
+
+            if self.quiet
+                self.file(g, prefix + text[ls..<t.pos], read)?
+            else
+                self.space(f, t.pos)
+                self.file(g, "", read)?
+                self.space(f, t.stop)
+
+            self.open.pop()
+            last = t.stop
+
+        self.copy(f, last, end, prefix)
+        Ok(())
+    end file
+
+// Whether bytes `a..<b` of `b` are spaces and tabs.
+private blank(bytes: []const u8, a: usize, b: usize) -> bool
+    for i in a..<b
+        if bytes[i] != u8(' ') && bytes[i] != u8('\t') && bytes[i] != u8('\r') then return false
+
+    true
+
+// The offset of the newline ending the line holding offset `at`, or the end of the text.
+private line_end(b: []const u8, at: usize) -> usize
+    var k = at
+
+    while k < b.len && b[k] != u8('\n') do k += 1
+
+    k
+
+// The file an include directive names, where comment `c` (as written, its delimiters too) is one: `$I`
+// or `$i` first, then a space or a tab, then the name. "" where it names none.
+include_name(c: string) -> Option[string]
+    val n = c.bytes.len
+    val inner = if c.starts_with("{") then c[1..<n - 1] else c[2..<n - 2]
+    val k = inner.bytes
+
+    if k.len < 3 || k[0] != u8('$') || (k[1] != u8('I') && k[1] != u8('i')) || (k[2] != u8(' ') && k[2] != u8('\t'))
+        return None
+
+    Some(inner[3..<k.len].trim())
+
+// The program `text` read from `name`, in quiet syntax where `quiet`, with the include files its
+// directives name spliced in, read with `read`.
+splice(name: string, text: string, quiet: bool, read: Reader) -> Spliced
+    var s = Splicer(quiet)
+
+    s.names.push(name)
+    s.texts.push(text)
+    s.open.push(0)
+
+    val err = s.file(0, "", read) match
+        Ok(_) -> None
+        Err(e) -> Some(e)
+
+    Spliced(from_utf8_lossy(s.out.view()), s.names, s.texts, s.pieces, err = err)
