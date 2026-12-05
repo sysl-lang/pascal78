@@ -235,10 +235,32 @@ p := 3
 writeln(p * p)
 ```
 
+### Include files
+
+An include directive, `{$I name}` or `(*$I name*)` (UCSD Pascal's), stands alone on its line, and
+the file it names is written at column 0. Its text goes in where the directive stands, every line of
+it indented as far as the directive's line, and is read as though written there — at the program's
+level for declarations, or in the middle of a body at any depth for statements:
+
+```pascal
+for i := 1 to limit do
+  if odd(i) then
+    {$I odd.inc}
+  else
+    writeln(i, ' even')
+```
+
+with `odd.inc` holding `sum := sum + i` and `show(i)` on two lines at column 0. The name is read
+relative to the file holding the directive, and includes nest, each adding its own indentation. A
+file included from quiet syntax is quiet too, whatever its name; including a `.pas` file is refused,
+as including a `.qp` file from standard Pascal is. An error in an included file names that file, and
+the line and column as the file itself is written.
+
 ## Lexical rules
 
 - Comments are `{ … }` and `(* … *)`, as in the Report. A line holding only comments, and a blank
-  line, have no part in the indentation. A compiler option `(*$…*)` is a comment.
+  line, have no part in the indentation. A compiler option `(*$…*)` other than an include directive
+  is a comment.
 - A line's indentation is all spaces or all tabs, and a program indented with one never uses the
   other.
 - `elif` is a word symbol in a `.qp` file, and may not be a name there. In a `.pas` file it is an
@@ -266,6 +288,8 @@ Each is reported, like any compile error, as `file:line:col: message` at the pla
 | `this record has no fields indented under it; an empty one is 'record end'` | |
 | `the variant part ends the field list` | |
 | `'elif' is a word symbol in quiet syntax` | |
+| `an include directive in quiet syntax stands on a line of its own` | |
+| `a quiet-syntax program cannot include 'x.pas', which is standard Pascal` | |
 
 An error the compiler finds in the program itself points into the quiet text too: a token the filter
 supplies stands where the text before it ends.
@@ -275,7 +299,8 @@ supplies stands where the text before it ends.
 `p78c -P prog.qp` writes the standard program to `prog.pas` (or to `-o`'s file): the comments kept,
 one statement or declaration to a line, each line indented two spaces to a block, and every name,
 number and string spelled as the quiet text spells it. The program it writes compiles to exactly the
-p-code the quiet text does.
+p-code the quiet text does. Each include file's text is written in place of its directive, so the
+standard program stands alone: an included quiet file could not be included from standard Pascal.
 
 ## How it works
 

@@ -1,25 +1,53 @@
 module sh.sysl.pascal78.compiler
 
-// The compiler's entry points: Pascal source to p-code text, and to a code file.
+// The compiler's entry points: Pascal source to p-code text, and to a code file. Each reads the
+// program's include files (`include.sysl`) with a `Reader`; those without one have none to read.
 
 import sysl.buf.Buf
 import sh.sysl.pascal78.pcode.{CodeFile, assemble}
 import sh.sysl.parsing.source_of
 
-// The tokens the parser reads for the program `text` read from `name`: those of the standard program
-// a quiet-syntax text stands for where `name` ends in `.qp`, the text's own otherwise.
-tokens_of(name: string, text: string) -> Result[Buf[Token], CError]
-    if is_quiet(name) then quiet_tokens(text) else lex(text)
+// The tokens the parser reads for the spliced program `s`: those of the standard program a
+// quiet-syntax text stands for where `quiet`, the text's own otherwise.
+private spliced_tokens(s: Spliced, quiet: bool) -> Result[Buf[Token], CError]
+    if s.err is Some(e) then return Err(e)
 
-// The p-code text of the Pascal program `text` read from `name`; the first compile error instead.
-compile_source(name: string, text: string) -> Result[string, CError]
-    var c = new_compiler(tokens_of(name, text)?)
+    if quiet then quiet_tokens(s.text) else lex(s.text)
+
+// The p-code text of the spliced program `s`; the first compile error instead.
+private compile_spliced(s: Spliced, quiet: bool) -> Result[string, CError]
+    var c = new_compiler(spliced_tokens(s, quiet)?)
 
     c.program()?
     Ok(render(c))
 
+// The p-code text of the Pascal program `text` read from `name`, which includes no files; the first
+// compile error instead.
+compile_source(name: string, text: string) -> Result[string, CError] =
+    compile_spliced(splice(name, text, is_quiet(name), no_files), is_quiet(name))
+
 // The p-code text of the Pascal program `text`, in standard syntax; the first compile error instead.
 compile_text(text: string) -> Result[string, CError] = compile_source("", text)
+
+// The p-code text of the Pascal program `text` read from `name`, its include files read with `read`;
+// the first compile error instead, as `file:line:col: message` for the file it is in.
+compile_files(name: string, text: string, read: Reader) -> Result[string, string]
+    val s = splice(name, text, is_quiet(name), read)
+
+    compile_spliced(s, is_quiet(name)) match
+        Ok(t) -> Ok(t)
+        Err(e) -> Err(s.locate(e))
+
+// The standard Pascal program the quiet-syntax program `text` read from `name` stands for, its
+// include files read with `read` and written in place; the first error instead, located as
+// `compile_files` locates one.
+quiet_standard_files(name: string, text: string, read: Reader) -> Result[string, string]
+    val s = splice(name, text, true, read)
+    val r = if s.err is Some(e) then Err(e) else quiet_standard(s.text)
+
+    r match
+        Ok(t) -> Ok(t)
+        Err(e) -> Err(s.locate(e))
 
 // `e` as `name:line:col: message`.
 located(name: string, text: string, e: CError) -> string
@@ -27,13 +55,15 @@ located(name: string, text: string, e: CError) -> string
 
     s"$name:${loc.line}:${loc.col}: ${e.msg}"
 
-// The code file of the Pascal program `text` read from `name`; the first compile error, as
-// `name:line:col: message`, instead.
-compile(name: string, text: string) -> Result[CodeFile, string]
-    val src = compile_source(name, text) match
-        Ok(s) -> s
-        Err(e) -> return Err(located(name, text, e))
+// The code file of the Pascal program `text` read from `name`, its include files read with `read`;
+// the first compile error, as `file:line:col: message`, instead.
+compile_with(name: string, text: string, read: Reader) -> Result[CodeFile, string]
+    val src = compile_files(name, text, read)?
 
     assemble(src) match
         Ok(f) -> Ok(f)
         Err(e) -> Err(s"$name: the generated p-code does not assemble ($e); this is a compiler bug")
+
+// The code file of the Pascal program `text` read from `name`, which includes no files; the first
+// compile error, as `name:line:col: message`, instead.
+compile(name: string, text: string) -> Result[CodeFile, string] = compile_with(name, text, no_files)

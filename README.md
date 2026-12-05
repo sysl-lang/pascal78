@@ -88,6 +88,10 @@ real 13 (`-1.234568E+03`) and a string its length, `page` writes a form feed, an
 line ends with byte 10, a last line without one reads as though it had one, and a file that is not
 a program parameter is a scratch file that vanishes with its variable.
 
+UCSD Pascal's include files are there as an extension: a comment `{$I name}` or `(*$I name*)`
+stands for the text of the file `name`, read relative to the file holding it (they nest, and an
+error in one names that file, its line and its column).
+
 ## The plan
 
 1. **The p-machine on the Mac**, in sysl: a textual p-code assembler and disassembler, and an

@@ -1,0 +1,225 @@
+module sh.sysl.pascal78.compiler
+@tests
+
+// Include files (`include.sysl`), each program compiled with its include files read from a map of
+// name to text: what it compiles to, compared with the program written out in one file, and the
+// errors, each naming the file it is in.
+
+import sysl.container.{Map, map}
+
+// The files `fs`, given as a name, its text, a name, its text, ...
+private files(fs: []const string) -> Map[string, string]
+    var m: Map[string, string] = map()
+    var i: usize = 0
+
+    while i + 1 < fs.len
+        m.put(fs[i], fs[i + 1])
+        i += 2
+
+    m
+
+// A reader of the files `fs`.
+private reader(fs: Map[string, string]) -> Reader
+    n -> fs.get(n) match
+        Some(t) -> Ok(t)
+        None -> Err("no such file")
+
+// The error compiling program `main`, named `name`, with the include files `fs` gives, as
+// `file:line:col: message`; "ok" when it compiles.
+private ierrs(name: string, main: string, fs: []const string) -> string
+    compile_files(name, main, reader(files(fs))) match
+        Ok(_) -> "ok"
+        Err(e) -> e
+
+// Asserts program `main`, named `name`, with the include files `fs`, compiles to the p-code the
+// program `whole`, in one file of the same syntax, does.
+private same_as(name: string, main: string, fs: []const string, whole: string)
+    val got = compile_files(name, main, reader(files(fs))) match
+        Ok(t) -> t
+        Err(e) -> panic(e)
+    val want = compile_source(name, whole) match
+        Ok(t) -> t
+        Err(e) -> panic(located(name, whole, e))
+
+    assert_eq(got, want)
+
+@test
+include_at_declaration_level()
+    same_as("t.pas", "program t(output);\n{$I decls.inc}\nbegin\n  i := 3; writeln(i)\nend.\n",
+        ["decls.inc", "var i: integer;\n"],
+        "program t(output);\nvar i: integer;\nbegin\n  i := 3; writeln(i)\nend.\n")
+
+@test
+include_at_statement_level()
+    same_as("t.pas", "program t(output);\nvar i: integer;\nbegin\n  (*$I body.inc*)\nend.\n",
+        ["body.inc", "i := 1;\nwriteln(i)\n"],
+        "program t(output);\nvar i: integer;\nbegin\n  i := 1;\nwriteln(i)\nend.\n")
+
+@test
+include_both_spellings_and_either_case()
+    val whole = "program t(output);\nvar i: integer;\nbegin\n  i := 1; writeln(i)\nend.\n"
+
+    same_as("t.pas", "program t(output);\n{$I v.inc}\nbegin\n  (*$I s.inc*)\nend.\n", ["v.inc", "var i: integer;", "s.inc", "i := 1; writeln(i)"], whole)
+    same_as("t.pas", "program t(output);\n{$i v.inc}\nbegin\n  (*$i\ts.inc  *)\nend.\n", ["v.inc", "var i: integer;", "s.inc", "i := 1; writeln(i)"], whole)
+
+@test
+include_text_does_not_run_into_the_tokens_around_it()
+    // Without a space either side, `begin`, `writeln` and `end` would run together into one name.
+    same_as("t.pas", "program t(output);\nbegin{$I w.inc}end.\n", ["w.inc", "writeln"], "program t(output);\nbegin writeln end.\n")
+
+@test
+include_nests()
+    same_as("t.pas", "program t(output);\n{$I a.inc}\nbegin\n  writeln(i, j)\nend.\n",
+        ["a.inc", "var i: integer;\n{$I b.inc}\n", "b.inc", "j: integer;\n"],
+        "program t(output);\nvar i: integer;\nj: integer;\nbegin\n  writeln(i, j)\nend.\n")
+
+@test
+include_the_same_file_twice_is_not_a_cycle()
+    same_as("t.pas", "program t(output);\nbegin\n  {$I w.inc};\n  {$I w.inc}\nend.\n", ["w.inc", "writeln"],
+        "program t(output);\nbegin\n  writeln;\n  writeln\nend.\n")
+
+@test
+include_paths_are_relative_to_the_including_file()
+    val whole = "program t(output);\nvar i, j, k: integer;\nbegin\nend.\n"
+
+    // `sub/a.inc` names `b.inc`, which is `sub/b.inc`, and `../c.inc`, which is `c.inc`.
+    same_as("t.pas", "program t(output);\nvar i,\n{$I sub/a.inc}\nbegin\nend.\n",
+        ["sub/a.inc", "{$I b.inc}\n{$I ../c.inc}\n", "sub/b.inc", "j,", "c.inc", "k: integer;"], whole)
+    // A program in a directory reads its include files from that directory.
+    same_as("dir/t.pas", "program t(output);\n{$I v.inc}\nbegin\nend.\n", ["dir/v.inc", "var i, j, k: integer;"], whole)
+    // `./` and `x/..` name the same file.
+    same_as("t.pas", "program t(output);\n{$I ./sub/../v.inc}\nbegin\nend.\n", ["v.inc", "var i, j, k: integer;"], whole)
+
+@test
+include_cycles_are_refused()
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I a.inc}\nbegin\nend.\n", ["a.inc", "\n  {$I a.inc}\n"]),
+        "a.inc:2:3: 'a.inc' is already being included here; includes cannot form a cycle")
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I a.inc}\nbegin\nend.\n", ["a.inc", "{$I b.inc}", "b.inc", "{$I a.inc}"]),
+        "b.inc:1:1: 'a.inc' is already being included here; includes cannot form a cycle")
+    // The program is open too.
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I a.inc}\nbegin\nend.\n", ["a.inc", "{$I t.pas}"]),
+        "a.inc:1:1: 't.pas' is already being included here; includes cannot form a cycle")
+    // Spelled another way, still the same file.
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I sub/a.inc}\nbegin\nend.\n", ["sub/a.inc", "{$I ../sub/./a.inc}"]),
+        "sub/a.inc:1:1: '../sub/./a.inc' is already being included here; includes cannot form a cycle")
+
+@test
+include_a_missing_file_is_an_error_at_its_directive()
+    assert_eq(ierrs("t.pas", "program t(output);\nbegin\n  {$I gone.inc}\nend.\n", []),
+        "t.pas:3:3: the include file 'gone.inc' cannot be read: no such file")
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I sub/a.inc}\nbegin\nend.\n", ["sub/a.inc", "var i: integer;\n (*$I gone.inc*)"]),
+        "sub/a.inc:2:2: the include file 'sub/gone.inc' cannot be read: no such file")
+    // A compile with no reader has no files to read.
+    assert_eq(errs("program t(output);\n{$I a.inc}\nbegin\nend.\n"), "2:1: the include file 'a.inc' cannot be read: there are no include files here")
+
+@test
+include_a_directive_naming_no_file_is_an_error()
+    assert_eq(ierrs("t.pas", "program t(output);\nbegin\n  {$I   }\nend.\n", []), "t.pas:3:3: this include directive names no file")
+
+@test
+include_other_directives_stay_comments()
+    // `$I+` and `$I-` are UCSD's I/O checking switches, and a `$` not first is no directive at all.
+    for c in ["{$R+}", "(*$I-*)", "{$I+}", "{$Include x}", "{ $I x }", "{$I}", "(*$ x*)", "{}", "(**)"]
+        assert_eq(s"$c: ${errs(s"program t(output);\n$c\nbegin\nend.\n")}", s"$c: ok")
+
+@test
+include_errors_name_the_included_file()
+    val main = "program t(output);\n{$I decls.inc}\nbegin\n  i := 1\nend.\n"
+
+    assert_eq(ierrs("t.pas", main, ["decls.inc", "var i: integer;\n    j: colour;\n"]), "decls.inc:2:8: 'colour' is not declared")
+    // The lexer's errors too, and a comment left open in an included file does not reach past it.
+    assert_eq(ierrs("t.pas", main, ["decls.inc", "var i: integer;\n  { open\n"]), "decls.inc:2:3: this comment is not closed")
+    assert_eq(ierrs("t.pas", main, ["decls.inc", "var i: integer;\nconst s = 'open;\n"]), "decls.inc:2:11: this string is not closed on its line")
+    // A nested file's error names the nested file.
+    assert_eq(ierrs("t.pas", main, ["decls.inc", "var i: integer;\n{$I more.inc}\n", "more.inc", "\n\n k: kind;"]), "more.inc:3:5: 'kind' is not declared")
+
+@test
+include_errors_after_an_include_still_locate_in_the_includer()
+    val main = "program t(output);\n{$I decls.inc}\nbegin\n  j := 1\nend.\n"
+
+    assert_eq(ierrs("t.pas", main, ["decls.inc", "var i: integer;\nk: integer;\nl: integer;\n"]), "t.pas:4:3: 'j' is not declared")
+    // And the same error with no include at all, byte for byte.
+    assert_eq(ierrs("t.pas", "program t(output);\nvar i: integer;\nbegin\n  j := 1\nend.\n", []), "t.pas:4:3: 'j' is not declared")
+    // On the directive's own line, after it.
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I decls.inc} j: colour;\nbegin\nend.\n", ["decls.inc", "var i: integer;\n"]),
+        "t.pas:2:19: 'colour' is not declared")
+
+@test
+include_kinds_do_not_mix()
+    assert_eq(ierrs("t.pas", "program t(output);\n{$I q.qp}\nbegin\nend.\n", ["q.qp", "var i: integer"]),
+        "t.pas:2:1: a standard Pascal program cannot include 'q.qp', which is in quiet syntax")
+    assert_eq(ierrs("t.qp", "program t(output)\n{$I s.pas}\n", ["s.pas", "var i: integer;"]),
+        "t.qp:2:1: a quiet-syntax program cannot include 's.pas', which is standard Pascal")
+
+@test
+include_quiet_at_declaration_level()
+    same_as("t.qp", "program t(output)\n{$I decls.inc}\ni := 3\nwriteln(i)\n",
+        ["decls.inc", "var\n  i: integer\nprocedure p\n  writeln(1)\n"],
+        "program t(output)\nvar\n  i: integer\nprocedure p\n  writeln(1)\ni := 3\nwriteln(i)\n")
+
+@test
+include_quiet_mid_body_at_depth_is_reindented()
+    val main = """
+        program t(output)
+        var i: integer
+        procedure p
+          if i > 0 then
+            {$I body.inc}
+          writeln('after')
+        p
+        """
+    val whole = """
+        program t(output)
+        var i: integer
+        procedure p
+          if i > 0 then
+            while i > 0 do
+              writeln(i)
+              i := i - 1
+            writeln('done')
+          writeln('after')
+        p
+        """
+
+    same_as("t.qp", main, ["body.inc", "while i > 0 do\n  writeln(i)\n  i := i - 1\nwriteln('done')\n"], whole)
+
+@test
+include_quiet_nests_adding_each_indent()
+    same_as("t.qp", "program t(output)\nvar i: integer\nif i = 0 then\n  {$I a.inc}\n",
+        ["a.inc", "i := 1\nif i = 1 then\n  {$I b.inc}\n", "b.inc", "writeln(i)\nwriteln(i + 1)"],
+        "program t(output)\nvar i: integer\nif i = 0 then\n  i := 1\n  if i = 1 then\n    writeln(i)\n    writeln(i + 1)\n")
+
+@test
+include_quiet_errors_name_the_included_file_and_its_own_column()
+    // `body.inc` is laid down two deeper than it is written, but an error in it counts its own columns.
+    assert_eq(ierrs("t.qp", "program t(output)\nif true then\n  {$I body.inc}\n", ["body.inc", "writeln(1)\nx := 2\n"]),
+        "body.inc:2:1: 'x' is not declared")
+    // Its indentation is its own to get right: a line deeper than any block opens.
+    assert_eq(ierrs("t.qp", "program t(output)\nif true then\n  {$I body.inc}\n", ["body.inc", "writeln(1)\n  writeln(2)\n"]),
+        "body.inc:2:3: unexpected indent")
+    assert_eq(ierrs("t.qp", "program t(output)\n{$I body.inc}\nx := 1\n", ["body.inc", "writeln(1)\n"]), "t.qp:3:1: 'x' is not declared")
+
+@test
+include_quiet_directive_stands_alone_on_its_line()
+    assert_eq(ierrs("t.qp", "program t(output)\nwriteln(1) {$I body.inc}\n", ["body.inc", "writeln(2)"]),
+        "t.qp:2:12: an include directive in quiet syntax stands on a line of its own")
+    assert_eq(ierrs("t.qp", "program t(output)\n{$I body.inc} writeln(1)\n", ["body.inc", "writeln(2)"]),
+        "t.qp:2:1: an include directive in quiet syntax stands on a line of its own")
+    // Spaces after it are nothing.
+    same_as("t.qp", "program t(output)\n{$I body.inc}   \n", ["body.inc", "writeln(2)"], "program t(output)\nwriteln(2)\n")
+
+@test
+include_quiet_standard_writes_the_included_text_in_place()
+    val got = quiet_standard_files("t.qp", "program t(output)\nvar i: integer\nif i = 0 then\n  {$I body.inc}\n",
+            reader(files(["body.inc", "{ from body }\ni := 1\nwriteln(i)\n"]))) match
+        Ok(t) -> t
+        Err(e) -> panic(e)
+
+    assert_eq(got, "program t(output);\nvar i: integer;\nbegin\n  if i = 0 then begin\n    { from body }\n    i := 1;\n    writeln(i)\n  end\nend.\n")
+    assert_eq(compile_text(got).is_ok(), true)
+
+    val err = quiet_standard_files("t.qp", "program t(output)\n{$I gone.inc}\n", reader(files([]))) match
+        Ok(t) -> t
+        Err(e) -> e
+
+    assert_eq(err, "t.qp:2:1: the include file 'gone.inc' cannot be read: no such file")
