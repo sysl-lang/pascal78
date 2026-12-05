@@ -1,0 +1,60 @@
+module sh.sysl.pascal78.pmachine
+@tests
+
+// The string opcodes and services (`docs/pcode.md` § 6, Strings, and § 9) at the edges the
+// conformance programs do not reach: nil on either address, the order of their traps, a maximum
+// length of 0, and a string one character past the maximum.
+
+// A body that first makes the local at 8 the string 'ab' (a string[3]).
+private val AB = "LLA 8 | LDCB 2 | STB | LLA 9 | LDCB 97 | STB | LLA 10 | LDCB 98 | STB"
+
+@test
+str_every_string_opcode_traps_nil_on_either_address()
+    for body in ["LDCN | LLA 8 | SAS 3", "LLA 8 | LDCN | SAS 3", "LDCN | LDCB 1 | SIX", "LDCN | LLA 8 | SCAT 3",
+            "LLA 8 | LDCN | SCAT 3", "LDCN | LLA 8 | SCMP", "LLA 8 | LDCN | SCMP", "LDCN | LLA 8 | LDCB 1 | LDCB 0 | SCPY",
+            "LLA 8 | LDCN | LDCB 1 | LDCB 0 | SCPY", "LDCN | LDCB 1 | LDCB 0 | SDEL", "LDCN | LLA 8 | LDCB 1 | SINS 3",
+            "LLA 8 | LDCN | LDCB 1 | SINS 3", "LDCN | LLA 8 | SPOS", "LLA 8 | LDCN | SPOS", "LDCB 1 | LDCN | SCVI 3",
+            "LDCN | SPLT", "LDCN | LDCB 5 | CSP RDS"]
+        assert_eq(s"$body: ${shows(body)}", s"$body: !NIL")
+
+@test
+str_a_maximum_length_of_0_is_no_operand()
+    for body in ["LLA 8 | LLA 16 | SAS 0", "LLA 8 | LLA 16 | SCAT 0", "LLA 8 | LLA 16 | LDCB 1 | SINS 0",
+            "LDCB 1 | LLA 8 | SCVI 0", "LLA 8 | LDCB 0 | CSP RDS", "LLA 8 | LDCI 256 | CSP RDS"]
+        assert_eq(s"$body: ${shows(body)}", s"$body: !OPCODE")
+
+@test
+str_an_insert_checks_its_place_before_its_room()
+    // 'ab' into itself, a string[3]: at place 4 the place is wrong and the room too; RANGE first.
+    assert_eq(shows(s"$AB | LLA 8 | LLA 8 | LDCB 4 | SINS 3"), "!RANGE")
+    assert_eq(shows(s"$AB | LLA 8 | LLA 8 | LDCB 3 | SINS 3"), "!STRING")
+    assert_eq(shows(s"$AB | LLA 8 | LLA 8 | LDCB 0 | SINS 4"), "!RANGE")
+    assert_eq(top(s"$AB | LLA 8 | LLA 8 | LDCB 3 | SINS 4 | LLA 8 | LDB"), 4)
+
+@test
+str_a_string_one_past_the_maximum_is_not_stored()
+    // 'abab' stored as a string[4] fits; as a string[3] it traps.
+    assert_eq(top(s"$AB | LLA 8 | LLA 8 | SCAT 4 | LLA 16 | LLA 8 | SAS 4 | LLA 16 | LDB"), 4)
+    assert_eq(shows(s"$AB | LLA 8 | LLA 8 | SCAT 4 | LLA 16 | LLA 8 | SAS 3"), "!STRING")
+    assert_eq(shows(s"$AB | LLA 8 | LLA 8 | SCAT 3"), "!STRING")
+
+@test
+str_copy_and_delete_take_counts_from_0_and_places_from_1()
+    assert_eq(top(s"$AB | LLA 16 | LLA 8 | LDCB 3 | LDCB 0 | SCPY | LLA 16 | LDB"), 0)
+    assert_eq(shows(s"$AB | LLA 16 | LLA 8 | LDCB 4 | LDCB 0 | SCPY"), "!RANGE")
+    assert_eq(shows(s"$AB | LLA 16 | LLA 8 | LDCB 1 | LDCI -1 | SCPY"), "!RANGE")
+    assert_eq(top(s"$AB | LLA 8 | LDCB 3 | LDCB 0 | SDEL | LLA 8 | LDB"), 2)
+    assert_eq(shows(s"$AB | LLA 8 | LDCB 0 | LDCB 0 | SDEL"), "!RANGE")
+    assert_eq(shows(s"$AB | LLA 8 | LDCB 1 | LDCI -1 | SDEL"), "!RANGE")
+
+@test
+str_compare_answers_minus_one_zero_or_one()
+    assert_eq(top(s"$AB | LLA 8 | LLA 8 | SCMP"), 0)
+    // A byte above 127 is greater, as an unsigned byte.
+    assert_eq(top(s"$AB | LLA 10 | LDCB 200 | STB | LLA 16 | LLA 8 | SAS 3 | LLA 10 | LDCB 98 | STB | LLA 16 | LLA 8 | SCMP"), 1)
+    assert_eq(top(s"$AB | LLA 16 | LLA 8 | SAS 3 | LLA 16 | LDCB 1 | STB | LLA 16 | LLA 8 | SCMP"), -1)
+
+@test
+str_split_answers_the_characters_and_the_length()
+    assert_eq(word(ran(s"$AB | LLA 8 | SPLT"), 0), 2)
+    assert_eq(word(ran(s"$AB | LLA 8 | SPLT | DRP | LLA 8 | SBI"), 0), 1)

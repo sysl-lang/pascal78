@@ -1,0 +1,7 @@
+; A string opcode's maximum length is 1..255: SCAT 0 traps OPCODE.
+.const abc bytes 3 97 98 99
+.proc main 1 0 4            ; C: string[3] at 8
+    LLA 8
+    LCA abc
+    SCAT 0
+    RET 0

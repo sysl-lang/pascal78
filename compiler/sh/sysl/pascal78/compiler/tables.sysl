@@ -18,6 +18,8 @@ enum Kind
     KSet
     KPtr
     KFile
+    // UCSD's `string[n]`, n its `hi`: a length byte, then n bytes for the characters.
+    KString
     // The type of `nil`, which is every pointer type's.
     KNil
 end Kind
@@ -203,3 +205,9 @@ val T_TEXT = 4
 val T_NIL = 5
 // The type of `[]`, compatible with every set type.
 val T_EMPTYSET = 6
+// UCSD's `string`, which is `string[80]`.
+val T_STRING = 7
+// The type of `''`, a string constant of no characters.
+val T_EMPTYSTR = 8
+// `string[255]`, the type of what `concat` and `copy` answer.
+val T_STR255 = 9

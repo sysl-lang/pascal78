@@ -40,6 +40,11 @@ lex_strings_double_their_apostrophe()
     assert_eq(kinds("'it''s' 'a'"), "str:it's str:a eof: ")
 
 @test
+lex_two_apostrophes_alone_are_the_empty_string()
+    assert_eq(kinds("'' ''''"), "str: str:' eof: ")
+    assert_eq(kinds("s := ''"), "id:s sym::= str: eof: ")
+
+@test
 lex_comments_of_both_forms_are_skipped()
     assert_eq(kinds("a { x } b (* y *) c"), "id:a id:b id:c eof: ")
 
@@ -69,7 +74,6 @@ lex_errors()
     assert_eq(kinds("{ open"), "error at 0: this comment is not closed")
     assert_eq(kinds("(* open"), "error at 0: this comment is not closed")
     assert_eq(kinds("x := 'abc"), "error at 5: this string is not closed")
-    assert_eq(kinds("''"), "error at 0: a string has at least one character")
     assert_eq(kinds("32768"), "error at 0: the integer constant 32768 exceeds maxint (32767)")
     assert_eq(kinds("32767"), "int:32767 eof: ")
     assert_eq(kinds("a ! b"), "error at 2: the character '!' is not a Pascal symbol")

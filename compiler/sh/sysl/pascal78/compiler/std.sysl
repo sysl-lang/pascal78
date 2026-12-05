@@ -129,6 +129,7 @@ impl Compiler
         if id == SP_NEW || id == SP_DISPOSE then return self.std_new(id == SP_NEW)
         if id == SP_PACK then return self.std_pack()
         if id == SP_UNPACK then return self.std_unpack()
+        if id >= SP_DELETE then return self.string_proc(id)
 
         val name = if id == SP_RESET then "reset" elif id == SP_REWRITE then "rewrite" elif id == SP_PAGE then "page" elif id == SP_GET then "get" else "put"
         val f = self.file_param(name, id == SP_PAGE, F_OUTPUT, pos)?
@@ -240,6 +241,19 @@ impl Compiler
 
             self.push_file(f)
             self.emit("CSP FGET")
+            return Ok(())
+
+        if self.is_ustring(d.ty)
+            // UCSD: the rest of the line, its line end left.
+            self.addr(d)
+            self.push_int(self.ty(d.ty).hi)
+
+            if f.std == F_INPUT
+                self.emit("CSP RDS")
+            else
+                self.push_file(f)
+                self.emit("CSP FRDS")
+
             return Ok(())
 
         val h = self.host(d.ty)
@@ -380,6 +394,14 @@ impl Compiler
             self.load(e)
             self.push_int(n)
             self.width(n)?
+            self.emit(s"${svc}WRS")
+        elif self.is_ustring(t)
+            // Its characters and current length; the default width is that length.
+            self.load(e)
+            self.emit("SPLT")
+
+            if self.is(":") then self.width(0)? else self.emit("DUP")
+
             self.emit(s"${svc}WRS")
         else
             return fail(p, s"write writes a char, an integer, a boolean, a real or a string, not ${self.type_name(t)}")
@@ -596,6 +618,8 @@ impl Compiler
 
     // A standard function's call, its name read.
     std_func(*self, id: int, pos: usize) -> Result[Item, CError]
+        if id >= SF_LENGTH then return self.string_func(id)
+
         if id == SF_EOF || id == SF_EOLN
             val f = self.file_param(if id == SF_EOF then "eof" else "eoln", true, F_INPUT, pos)?
 

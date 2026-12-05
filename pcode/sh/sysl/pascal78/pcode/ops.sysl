@@ -39,7 +39,7 @@ struct OpInfo
 private op(code: u8, name: string, form: Form) -> OpInfo = OpInfo(code, name, form)
 
 // Every opcode, in numeric order.
-val OPS: [97]OpInfo = [
+val OPS: [107]OpInfo = [
     op(0x00, "NOP", Plain), op(0x01, "LDCN", Plain), op(0x02, "LDCB", Byte), op(0x03, "LDCI", Word),
     op(0x04, "LDCR", Real), op(0x05, "LCA", Big), op(0x06, "DUP", Plain), op(0x07, "DRP", Plain),
     op(0x08, "LDL", Big), op(0x09, "STL", Big), op(0x0A, "LLA", Big),
@@ -64,6 +64,9 @@ val OPS: [97]OpInfo = [
     op(0x58, "EQUS", Plain), op(0x59, "NEQS", Plain), op(0x5A, "LEQS", Plain), op(0x5B, "GEQS", Plain),
     op(0x60, "EQUM", Big), op(0x61, "NEQM", Big), op(0x62, "LESM", Big), op(0x63, "LEQM", Big),
     op(0x64, "GRTM", Big), op(0x65, "GEQM", Big),
+    op(0x66, "SAS", Byte), op(0x67, "SIX", Plain), op(0x68, "SCAT", Byte), op(0x69, "SCMP", Plain),
+    op(0x6A, "SCPY", Plain), op(0x6B, "SDEL", Plain), op(0x6C, "SINS", Byte), op(0x6D, "SPOS", Plain),
+    op(0x6E, "SCVI", Byte), op(0x6F, "SPLT", Plain),
     op(0x70, "UJP", Jump), op(0x71, "FJP", Jump), op(0x72, "XJP", Case), op(0x73, "LJP", ByteWord),
     op(0x78, "CALL", Byte), op(0x79, "CXP", ByteByte), op(0x7A, "LPA", Byte), op(0x7B, "LXPA", ByteByte),
     op(0x7C, "CALLF", Plain), op(0x7D, "RET", Byte),
@@ -167,6 +170,16 @@ val LESM: u8 = 0x62
 val LEQM: u8 = 0x63
 val GRTM: u8 = 0x64
 val GEQM: u8 = 0x65
+val SAS: u8 = 0x66
+val SIX: u8 = 0x67
+val SCAT: u8 = 0x68
+val SCMP: u8 = 0x69
+val SCPY: u8 = 0x6A
+val SDEL: u8 = 0x6B
+val SINS: u8 = 0x6C
+val SPOS: u8 = 0x6D
+val SCVI: u8 = 0x6E
+val SPLT: u8 = 0x6F
 val UJP: u8 = 0x70
 val FJP: u8 = 0x71
 val XJP: u8 = 0x72
@@ -183,15 +196,15 @@ val CSP: u8 = 0x88
 val TRP: u8 = 0x89
 
 // The host services `CSP` names (§ 9), by number; an empty name is undefined.
-val SERVICES: [52]string = ["WRC", "WRI", "WRS", "WRB", "WRR", "WRF", "WLN", "RDC", "RDI", "RDR", "RLN",
-    "EOF", "EOL", "PKC", "", "", "SQT", "SIN", "COS", "EXP", "LN", "ATN", "", "", "", "", "", "", "", "", "",
-    "", "FSTD", "FEXT", "FRST", "FRWR", "FGET", "FPUT", "FBUF", "FEOF", "FEOL", "FWRC", "FWRI", "FWRS",
-    "FWRB", "FWRR", "FWRF", "FWLN", "FRDC", "FRDI", "FRDR", "FRLN"]
+val SERVICES: [53]string = ["WRC", "WRI", "WRS", "WRB", "WRR", "WRF", "WLN", "RDC", "RDI", "RDR", "RLN",
+    "EOF", "EOL", "PKC", "RDS", "", "SQT", "SIN", "COS", "EXP", "LN", "ATN", "", "", "", "", "", "", "", "",
+    "", "", "FSTD", "FEXT", "FRST", "FRWR", "FGET", "FPUT", "FBUF", "FEOF", "FEOL", "FWRC", "FWRI", "FWRS",
+    "FWRB", "FWRR", "FWRF", "FWLN", "FRDC", "FRDI", "FRDR", "FRLN", "FRDS"]
 
 // The trap reasons (§ 5), by number; reason 0 has no name.
-val TRAPS: [21]string = ["", "OVERFLOW", "DIVZERO", "MODULUS", "RANGE", "NIL", "SETRANGE", "CASE",
+val TRAPS: [22]string = ["", "OVERFLOW", "DIVZERO", "MODULUS", "RANGE", "NIL", "SETRANGE", "CASE",
     "REALOVERFLOW", "REALDOMAIN", "CONVERT", "STACK", "HEAP", "INPUT", "EOF", "OPCODE", "CALL", "SERVICE",
-    "DISPOSE", "FILEMODE", "FILEIO"]
+    "DISPOSE", "FILEMODE", "FILEIO", "STRING"]
 
 // The name a trap report gives reason `n`: its name, or `TRAP<n>` for one with none.
 trap_name(n: u8) -> string = if usize(n) < TRAPS.len && TRAPS[usize(n)] != "" then TRAPS[usize(n)] else s"TRAP$n"

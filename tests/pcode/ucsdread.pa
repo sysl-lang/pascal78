@@ -1,0 +1,75 @@
+; RDS reads a string to the line end and leaves the line end: the characters past the string's
+; maximum length are dropped, an empty line reads as the empty string, and a last line with no line
+; end reads whole. FRDS reads the same from a file variable on the input.
+.proc main 1 0 95           ; S: string[5] at 8, F: text at 14, T: string[80] at 22
+    LLA 8                   ; read(S) from 'abcdefgh'
+    LDCB 5
+    CSP RDS
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    CSP EOL                 ; the line end is left
+    LDCB 5
+    CSP WRB
+    CSP RLN
+    CSP WLN
+    LLA 22                  ; read(T) from an empty line
+    LDCB 80
+    CSP RDS
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 22
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    CSP RLN
+    CSP WLN
+    LLA 14                  ; F is the input; read(F, T)
+    LDCB 1
+    CSP FSTD
+    LLA 22
+    LDCB 80
+    LLA 14
+    CSP FRDS
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 22
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    LLA 14
+    CSP FRLN
+    CSP WLN
+    LLA 22                  ; read(T) from the last line, which has no line end
+    LDCB 80
+    CSP RDS
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 22
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    CSP EOF
+    LDCB 5
+    CSP WRB
+    CSP WLN
+    RET 0

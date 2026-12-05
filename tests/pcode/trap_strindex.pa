@@ -1,0 +1,14 @@
+; SIX takes indexes 1..L only: index 0, the length byte's place, traps RANGE.
+.const abc bytes 3 97 98 99
+.proc main 1 0 0
+    LCA abc                 ; character 3, the last
+    LDCB 3
+    SIX
+    LDB
+    LDCB 1
+    CSP WRC
+    CSP WLN
+    LCA abc                 ; character 0 traps
+    LDCB 0
+    SIX
+    RET 0

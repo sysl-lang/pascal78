@@ -1,0 +1,17 @@
+; SAS of a string exactly as long as the destination's maximum length is stored; one character longer
+; traps STRING.
+.const abcd bytes 4 97 98 99 100
+.const abc bytes 3 97 98 99
+.proc main 1 0 4            ; C: string[3] at 8
+    LLA 8                   ; C := 'abc'
+    LCA abc
+    SAS 3
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LLA 8                   ; C := 'abcd' traps
+    LCA abcd
+    SAS 3
+    RET 0

@@ -28,6 +28,10 @@ val SP_GET = 10
 val SP_PUT = 11
 val SP_RESET = 12
 val SP_REWRITE = 13
+// UCSD's string procedures.
+val SP_DELETE = 14
+val SP_INSERT = 15
+val SP_STR = 16
 
 // The standard functions' ids.
 val SF_ABS = 1
@@ -47,6 +51,11 @@ val SF_EXP = 14
 val SF_LN = 15
 val SF_SQRT = 16
 val SF_ARCTAN = 17
+// UCSD's string functions.
+val SF_LENGTH = 18
+val SF_CONCAT = 19
+val SF_COPY = 20
+val SF_POS = 21
 
 // `input` and `output`, as the `proc` of their symbols.
 val F_INPUT = 1
@@ -92,6 +101,8 @@ struct Compiler
     // The constant pool's lines, and the strings already in it.
     consts: Buf[string] = buf()
     strs: Map[string, string] = map()
+    // The UCSD string constants already in it, by their bytes' text in the pool line.
+    lstrs: Map[string, string] = map()
     str_types: Map[int, int] = map()
     set_types: Map[int, int] = map()
 
@@ -122,10 +133,14 @@ new_compiler(toks: Buf[Token]) -> Compiler
     c.types.push(Type(KFile, "text", host = T_TEXT, elem = T_CHAR, size = 8))
     c.types.push(Type(KNil, "nil", host = T_NIL))
     c.types.push(Type(KSet, "set", host = T_EMPTYSET, size = 32))
+    c.types.push(Type(KString, "string", hi = 80, host = T_STRING, size = 81))
+    c.types.push(Type(KString, "the empty string", hi = 0, host = T_EMPTYSTR, size = 1))
+    c.types.push(Type(KString, "", hi = 255, host = T_STR255, size = 256))
 
     c.scopes.push(0)
 
-    for (n, t) in [("integer", T_INT), ("real", T_REAL), ("boolean", T_BOOL), ("char", T_CHAR), ("text", T_TEXT)]
+    for (n, t) in [("integer", T_INT), ("real", T_REAL), ("boolean", T_BOOL), ("char", T_CHAR), ("text", T_TEXT),
+        ("string", T_STRING)]
         c.syms.push(Sym(n, SType, ty = t))
 
     c.syms.push(Sym("false", SConst, ty = T_BOOL, ival = 0))
@@ -135,12 +150,12 @@ new_compiler(toks: Buf[Token]) -> Compiler
     c.syms.push(Sym("output", SVar, ty = T_TEXT, proc = F_OUTPUT))
 
     val sps = ["read", "readln", "write", "writeln", "new", "dispose", "pack", "unpack", "page", "get", "put",
-        "reset", "rewrite"]
+        "reset", "rewrite", "delete", "insert", "str"]
 
     for i in 0..<sps.len do c.syms.push(Sym(sps[i], SStdProc, proc = int(i) + 1))
 
     val sfs = ["abs", "sqr", "odd", "succ", "pred", "ord", "chr", "trunc", "round", "eoln", "eof", "sin", "cos",
-        "exp", "ln", "sqrt", "arctan"]
+        "exp", "ln", "sqrt", "arctan", "length", "concat", "copy", "pos"]
 
     for i in 0..<sfs.len do c.syms.push(Sym(sfs[i], SStdFunc, proc = int(i) + 1))
 
@@ -275,6 +290,9 @@ impl Compiler
 
     str_len(self, t: int) -> int = self.ty(self.ty(t).index).hi
 
+    // UCSD's `string[n]` (`''`'s type among them); its maximum length is its `hi`.
+    is_ustring(self, t: int) -> bool = t >= 0 && self.kind(t) == KString
+
     // A scalar held in one word: an ordinal or a pointer.
     is_word(self, t: int) -> bool = self.is_ordinal(t) || self.kind(t) == KPtr || t == T_NIL
 
@@ -324,6 +342,7 @@ impl Compiler
         if self.is_string(t) then return s"a string of ${self.str_len(t)} characters"
 
         y.kind match
+            KString -> s"string[${y.hi}]"
             KSub -> s"the subrange ${y.lo}..${y.hi} of ${self.type_name(y.host)}"
             KEnum -> "an enumeration"
             KArray -> "an array"

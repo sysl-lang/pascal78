@@ -191,7 +191,7 @@ impl Compiler
             TStr ->
                 if signed then return fail(p, "a sign cannot stand before a string")
 
-                if t.text.bytes.len == 1 then Item(MConst, T_CHAR, ival = t.ival) else Item(MConst, self.string_type(int(t.text.bytes.len)), sval = t.text)
+                self.literal(t)
             TIdent ->
                 val f = self.find(t.text, t.pos)?
                 val s = self.syms[usize(f.sym)]
@@ -327,6 +327,9 @@ impl Compiler
 
                     if f.field < 0 && s.kind == SType
                         self.next()
+
+                        if s.ty == T_STRING && self.is("[") then return self.string_length()
+
                         return Ok(s.ty)
                 None -> return fail(t.pos, s"'${t.text}' is not declared")
 
@@ -650,7 +653,7 @@ impl Compiler
                 PValue ->
                     val k = self.kind(t)
 
-                    if k == KArray || k == KRecord then 2 elif k == KSet then 32 else self.size(t)
+                    if k == KArray || k == KRecord || k == KString then 2 elif k == KSet then 32 else self.size(t)
 
             for n in names do ps.push(Param(n, t, mode, 0, size))
 
@@ -701,13 +704,14 @@ impl Compiler
                 PValue ->
                     val k = self.kind(prm.ty)
 
-                    if k == KArray || k == KRecord
-                        // Passed as an address and copied into a local.
+                    if k == KArray || k == KRecord || k == KString
+                        // Passed as an address and copied into a local; a string of any length,
+                        // checked against the parameter's as it is copied.
                         val local = self.alloc(self.size(prm.ty))
 
                         self.emit(s"LLA $local")
                         self.emit_off("LDL", prm.off, pi)
-                        self.emit(s"MOV ${self.size(prm.ty)}")
+                        self.emit(if k == KString then s"SAS ${self.ty(prm.ty).hi}" else s"MOV ${self.size(prm.ty)}")
                         self.declare(Sym(prm.name, SVar, ty = prm.ty, level = pr.level, off = local), pp)?
                     else
                         self.declare(Sym(prm.name, SVar, ty = prm.ty, level = pr.level, off = prm.off, fix = pi), pp)?

@@ -34,6 +34,7 @@ val SERVICE: u8 = 17
 val DISPOSE: u8 = 18
 val FILEMODE: u8 = 19
 val FILEIO: u8 = 20
+val STRING: u8 = 21
 
 // The data space this interpreter uses (§ 10): the pools from `DATA_LO`, the stack down from `DATA_HI`.
 val DATA_LO: u16 = 0x0100
@@ -668,6 +669,7 @@ impl Machine
         elif op >= pc.UNI && op <= pc.DIF then self.set_op(op)
         elif op >= pc.EQUS && op <= pc.GEQS then self.set_compare(op)
         elif op >= pc.EQUM && op <= pc.GEQM then self.bytes_compare(op)?
+        elif op >= pc.SAS && op <= pc.SPLT then self.string_op(op)?
         elif op == pc.UJP then self.jump(self.fetch16()?)
         elif op == pc.FJP
             val rel = self.fetch16()?

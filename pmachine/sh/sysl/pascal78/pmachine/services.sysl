@@ -21,6 +21,7 @@ val RLN: u8 = 10
 val SEOF: u8 = 11
 val SEOL: u8 = 12
 val PKC: u8 = 13
+val RDS: u8 = 14
 val SQT: u8 = 16
 val SIN: u8 = 17
 val COS: u8 = 18
@@ -218,6 +219,22 @@ impl Machine
             if c == -1 then return Err(EOF)
 
             self.push(u16(if c == LF then int(u8(' ')) else c))
+        elif n == RDS
+            val m = self.pop_int()
+            val a = self.pop_addr()?
+            var len = 0
+
+            if m < 1 || m > 255 then return Err(OPCODE)
+            if self.speek(h) == -1 then return Err(EOF)
+
+            while self.speek(h) != -1 && self.speek(h) != LF
+                if len < m
+                    self.wr8(a +% u16(1 + len), u8(self.speek(h)))
+                    len += 1
+
+                self.stake(h)
+
+            self.wr8(a, u8(len))
         else
             return Err(SERVICE)
 
@@ -227,8 +244,8 @@ impl Machine
     // `CSP n`.
     service(*self, n: u8) -> Result[unit, u8]
         if n <= WLN then return self.console(n, H_OUTPUT)
-        if n <= PKC then return self.console(n, H_INPUT)
-        if n >= FSTD && n <= FRLN then return self.file_service(n)
+        if n <= RDS then return self.console(n, H_INPUT)
+        if n >= FSTD && n <= FRDS then return self.file_service(n)
 
         if n == SQT
             val x = self.pop_real()

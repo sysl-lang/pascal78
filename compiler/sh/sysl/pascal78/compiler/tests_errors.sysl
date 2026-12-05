@@ -178,3 +178,82 @@ err_procedure_parameters_have_value_parameters_only()
     assert_eq(errs(prog(d, "call(v)")), "4:6: 'v' has a parameter that is not a value parameter, so it cannot be passed as a parameter")
     assert_eq(errs(prog(d, "call(ok)")), "ok")
     assert_eq(errs(prog(d, "call(writeln)")), "4:6: the standard procedure 'writeln' cannot be passed as a parameter")
+
+// UCSD strings: the declarations below for every string test.
+private val SD = "type three = string[3]; var s: string; short: three; pa: packed array [1..5] of char; c: char; i: integer; b: boolean;"
+
+@test
+err_a_ucsd_string_holds_1_to_255_characters()
+    assert_eq(errs(prog("var s: string[0];", "")), "2:15: a string's maximum length is an integer constant in 1..255")
+    assert_eq(errs(prog("var s: string[256];", "")), "2:15: a string's maximum length is an integer constant in 1..255")
+    assert_eq(errs(prog("var s: string['a'];", "")), "2:15: a string's maximum length is an integer constant in 1..255")
+    assert_eq(errs(prog("var n: integer; s: string[n];", "")), "2:27: 'n' is not a constant")
+    assert_eq(errs(prog("const n = 255; var s: string[n]; t: string[1];", "")), "ok")
+    // A parameter's type is a type identifier, so `string[n]` is named in a type definition first.
+    assert_eq(errs(prog("procedure p(s: string[5]); begin end;", "")), "2:22: ')' expected, found '['")
+    // A function answers a word or a real, never a string.
+    assert_eq(errs(prog("function f: string; begin f := '' end;", "")), "2:13: a function's result type is an ordinal, real or pointer type")
+
+@test
+err_string_is_a_predeclared_name_a_program_may_take()
+    assert_eq(errs(prog("type string = integer; var s: string;", "s := 1")), "ok")
+    assert_eq(errs(prog("type string = integer; var s: string[5];", "")), "2:37: ';' expected, found '['")
+    assert_eq(errs(prog("var string, length, copy, pos: integer;", "string := 1; length := string + copy + pos")), "ok")
+    assert_eq(errs(prog("procedure delete; begin end; procedure insert(i: integer); begin end;", "delete; insert(1)")), "ok")
+
+@test
+err_a_string_is_assigned_a_string_or_a_string_constant_that_fits()
+    assert_eq(errs(prog(SD, "short := 'abc'; s := 'x'; s := ''; s := short; short := s")), "ok")
+    assert_eq(errs(prog(SD, "short := 'abcd'")), "4:10: the string constant of 4 characters is longer than three")
+    assert_eq(errs(prog(SD, "s := c")), "4:6: char is not assignment compatible with string")
+    assert_eq(errs(prog(SD, "s := pa")), "4:6: a string of 5 characters is not assignment compatible with string")
+    assert_eq(errs(prog(SD, "pa := s")), "4:7: string is not assignment compatible with a string of 5 characters")
+    assert_eq(errs(prog(SD, "c := ''")), "4:6: the empty string is not assignment compatible with char")
+    assert_eq(errs(prog(SD, "s := 1")), "4:6: integer is not assignment compatible with string")
+
+@test
+err_a_strings_index_is_an_integer_within_its_maximum_length()
+    assert_eq(errs(prog(SD, "c := s[1]; s[80] := c; c := short[i]; s[i + 1] := s[i]")), "ok")
+    assert_eq(errs(prog(SD, "c := s[0]")), "4:8: the index 0 is outside the characters 1..80 of string")
+    assert_eq(errs(prog(SD, "c := short[4]")), "4:12: the index 4 is outside the characters 1..3 of three")
+    assert_eq(errs(prog(SD, "c := s['a']")), "4:8: a string's index is an integer, not char")
+    // A character of a string is a component of a packed variable.
+    assert_eq(errs(prog(SD + " procedure p(var x: char); begin end;", "p(s[1])")), "4:3: a component of a packed variable cannot be a variable parameter")
+
+@test
+err_strings_are_compared_with_strings()
+    assert_eq(errs(prog(SD, "b := (s < short) or (s = 'a') or ('' <> s) or ('abc' >= s) or (s > '')")), "ok")
+    assert_eq(errs(prog(SD, "b := s = 1")), "4:8: string and integer cannot be compared")
+    assert_eq(errs(prog(SD, "b := s = c")), "4:8: string and char cannot be compared")
+    assert_eq(errs(prog(SD, "b := s = pa")), "4:8: string and a string of 5 characters cannot be compared")
+
+@test
+err_string_parameters()
+    val procs = " procedure v(x: three); begin end; procedure r(var x: string); begin end;"
+    val d = SD + procs
+
+    assert_eq(errs(prog(d, "v(s); v(short); v('abc'); v(''); v('a'); v(concat(s, s)); r(s)")), "ok")
+    assert_eq(errs(prog(d, "v('abcd')")), "4:3: the string constant of 4 characters is longer than three")
+    // A variable parameter takes a string of its own maximum length only.
+    assert_eq(errs(prog(d, "r(short)")), "4:3: the variable is three, but variable parameter 'x' is string")
+    assert_eq(errs(prog(SD + " t: string[80];" + procs, "r(t)")), "ok")
+
+@test
+err_the_string_routines_take_strings_and_integers()
+    assert_eq(errs(prog(SD, "i := length(s) + length('abc') + length('c') + pos('a', s); s := copy(concat(s, short, 'x', ''), 1, i); delete(s, 1, 1); insert('x', s, 1); str(i, s)")), "ok")
+    assert_eq(errs(prog(SD, "i := length(1)")), "4:13: length takes a string, not integer")
+    assert_eq(errs(prog(SD, "i := length(pa)")), "4:13: length takes a string, not a string of 5 characters")
+    assert_eq(errs(prog(SD, "i := pos(1, s)")), "4:10: a string expected, not integer")
+    assert_eq(errs(prog(SD, "s := concat(s, 1)")), "4:16: a string expected, not integer")
+    assert_eq(errs(prog(SD, "s := copy(s, 'a', 1)")), "4:14: char is not assignment compatible with integer")
+    assert_eq(errs(prog(SD, "s := copy(s, 1)")), "4:15: ',' expected, found ')'")
+    assert_eq(errs(prog(SD, "delete(i, 1, 1)")), "4:8: delete takes a string variable, not integer")
+    assert_eq(errs(prog(SD, "delete('ab', 1, 1)")), "4:8: delete takes a string variable")
+    assert_eq(errs(prog(SD, "insert('a', 'b', 1)")), "4:13: insert takes a string variable")
+    assert_eq(errs(prog(SD, "str(1, pa)")), "4:8: str takes a string variable, not a string of 5 characters")
+    assert_eq(errs(prog(SD, "str('a', s)")), "4:5: char is not assignment compatible with integer")
+
+@test
+err_strings_are_read_and_written_with_a_width()
+    assert_eq(errs(prog(SD, "read(s); readln(short); write(s, s:3, short:i); writeln(s)")), "ok")
+    assert_eq(errs(prog(SD, "writeln(s:3:1)")), "4:12: only a real is written with a fraction length")

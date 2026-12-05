@@ -1,0 +1,154 @@
+module sh.sysl.pascal78.pmachine
+
+// The string opcodes (`docs/pcode.md` § 6, Strings): UCSD's `string[n]`, a length byte then up to n
+// characters, worked on through addresses. Every opcode reads all it needs before it writes, so a
+// source and a destination may overlap.
+
+import pcode.sh.sysl.pascal78.pcode as pc
+import sysl.buf.{Buf, buf}
+
+impl Machine
+    // The `n` bytes at `a`.
+    private bytes_at(self, a: u16, n: int) -> Buf[u8]
+        var b: Buf[u8] = buf()
+
+        for i in 0..<n do b.push(self.rd8(a +% u16.wrap(i)))
+
+        b
+
+    // `b` written at `a`.
+    private put_bytes(*self, a: u16, b: Buf[u8])
+        for i in 0..<b.len() do self.wr8(a +% u16.wrap(i), b[i])
+
+    // A string opcode's maximum length operand: 1..255, else `OPCODE`.
+    private max_len(*self) -> Result[int, u8]
+        val m = self.fetch8()?
+
+        if m == 0 then return Err(OPCODE)
+
+        Ok(int(m))
+
+    // Executes string opcode `op`, `SAS` .. `SPLT`.
+    string_op(*self, op: u8) -> Result[unit, u8]
+        if op == pc.SAS
+            val m = self.max_len()?
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+            val n = int(self.rd8(a2))
+
+            if n > m then return Err(STRING)
+
+            self.put_bytes(a1, self.bytes_at(a2, n + 1))
+        elif op == pc.SIX
+            val i = self.pop_int()
+            val a = self.pop_addr()?
+
+            if i < 1 || i > int(self.rd8(a)) then return Err(RANGE)
+
+            self.push(a +% u16(i))
+        elif op == pc.SCAT
+            val m = self.max_len()?
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+            val l1 = int(self.rd8(a1))
+            val l2 = int(self.rd8(a2))
+
+            if l1 + l2 > m then return Err(STRING)
+
+            self.put_bytes(a1 +% u16(1 + l1), self.bytes_at(a2 +% 1, l2))
+            self.wr8(a1, u8(l1 + l2))
+        elif op == pc.SCMP
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+            val l1 = int(self.rd8(a1))
+            val l2 = int(self.rd8(a2))
+            var order = if l1 < l2 then -1 elif l1 > l2 then 1 else 0
+
+            for i in 1..(if l1 < l2 then l1 else l2)
+                val x = self.rd8(a1 +% u16(i))
+                val y = self.rd8(a2 +% u16(i))
+
+                if x != y
+                    order = if x < y then -1 else 1
+                    break
+
+            self.push(u16.wrap(order))
+        elif op == pc.SCPY
+            val n = self.pop_int()
+            val i = self.pop_int()
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+
+            if i < 1 || n < 0 || i + n - 1 > int(self.rd8(a2)) then return Err(RANGE)
+
+            self.put_bytes(a1 +% 1, self.bytes_at(a2 +% u16(i), n))
+            self.wr8(a1, u8(n))
+        elif op == pc.SDEL
+            val n = self.pop_int()
+            val i = self.pop_int()
+            val a = self.pop_addr()?
+            val len = int(self.rd8(a))
+
+            if i < 1 || n < 0 || i + n - 1 > len then return Err(RANGE)
+
+            self.put_bytes(a +% u16(i), self.bytes_at(a +% u16(i + n), len - (i + n - 1)))
+            self.wr8(a, u8(len - n))
+        elif op == pc.SINS
+            val m = self.max_len()?
+            val i = self.pop_int()
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+            val l1 = int(self.rd8(a1))
+            val l2 = int(self.rd8(a2))
+
+            if i < 1 || i > l2 + 1 then return Err(RANGE)
+            if l1 + l2 > m then return Err(STRING)
+
+            val src = self.bytes_at(a1 +% 1, l1)
+            val tail = self.bytes_at(a2 +% u16(i), l2 - i + 1)
+
+            self.put_bytes(a2 +% u16(i), src)
+            self.put_bytes(a2 +% u16(i + l1), tail)
+            self.wr8(a2, u8(l1 + l2))
+        elif op == pc.SPOS
+            val a2 = self.pop_addr()?
+            val a1 = self.pop_addr()?
+            val l1 = int(self.rd8(a1))
+            val l2 = int(self.rd8(a2))
+            var at = 0
+
+            if l1 > 0
+                for k in 1..l2 - l1 + 1
+                    var same = true
+
+                    for j in 0..<l1
+                        if self.rd8(a2 +% u16(k + j)) != self.rd8(a1 +% u16(1 + j))
+                            same = false
+                            break
+
+                    if same
+                        at = k
+                        break
+
+            self.push(u16(at))
+        elif op == pc.SCVI
+            val m = self.max_len()?
+            val a = self.pop_addr()?
+            val i = self.pop_int()
+            val text = s"$i"
+            val n = int(text.bytes.len)
+
+            if n > m then return Err(STRING)
+
+            self.wr8(a, u8(n))
+
+            for j in 0..<n do self.wr8(a +% u16(1 + j), text.bytes[usize(j)])
+        else
+            val a = self.pop_addr()?
+
+            self.push(a +% 1)
+            self.push(u16(self.rd8(a)))
+
+        Ok(())
+    end string_op
+end Machine

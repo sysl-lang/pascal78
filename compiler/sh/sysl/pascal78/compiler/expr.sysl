@@ -27,6 +27,8 @@ impl Compiler
                     self.emit("LDCN")
                 elif self.is_string(t)
                     self.emit(s"LCA ${self.string_const(it.sval)}")
+                elif self.is_ustring(t)
+                    self.emit(s"LCA ${self.ustring_const(self.str_lit(it).unwrap())}")
                 else
                     self.push_int(it.ival)
             MVar ->
@@ -71,6 +73,7 @@ impl Compiler
         elif self.is_word(t) then self.emit("STO")
         elif t == T_REAL then self.emit("STM 2")
         elif self.kind(t) == KSet then self.emit(s"STS ${self.set_bytes(t)}")
+        elif self.is_ustring(t) then self.emit(s"SAS ${self.ty(t).hi}")
         else self.emit(s"MOV ${self.size(t)}")
 
     // Whether a value of ordinal type `src` may lie outside ordinal type `target`.
@@ -90,6 +93,20 @@ impl Compiler
     coerce(*self, target: int, e: Item, pos: usize) -> Result[unit, CError]
         val t = e.ty
         val bad: Result[unit, CError] = fail(pos, s"${self.type_name(t)} is not assignment compatible with ${self.type_name(target)}")
+
+        if self.is_ustring(target)
+            // Any string, its length checked by `SAS` as it is stored; a string constant that cannot
+            // fit is refused here.
+            if self.is_ustring(t)
+                self.load(e)
+                return Ok(())
+
+            self.str_lit(e) match
+                Some(b) ->
+                    if int(b.len()) > self.ty(target).hi then return fail(pos, s"the string constant of ${b.len()} characters is longer than ${self.type_name(target)}")
+                None -> return bad
+
+            return self.push_str(e, pos)
 
         if target == T_REAL
             if !self.is_num(t) then return bad
@@ -214,6 +231,8 @@ impl Compiler
     // `it[index]`: a constant index is a fixed offset; any other is checked against the bounds and
     // scaled with `IXA`.
     index(*self, it: Item, p: usize) -> Result[Item, CError]
+        if self.is_ustring(it.ty) then return self.string_index(it)
+
         if self.kind(it.ty) != KArray then return fail(p, s"'[' indexes an array, not ${self.type_name(it.ty)}")
 
         val a = self.ty(it.ty)
@@ -270,10 +289,14 @@ impl Compiler
         if op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=" && op != "in" then return Ok(left)
 
         self.next()
+
+        val lmark = self.code.len()
+
         self.load(left)
 
         val rp = self.pos()
         val right = self.simple()?
+        val rmark = self.code.len()
 
         self.load(right)
 
@@ -293,7 +316,19 @@ impl Compiler
 
         val suffix = if op == "=" then "EQU" elif op == "<>" then "NEQ" elif op == "<" then "LES" elif op == "<=" then "LEQ" elif op == ">" then "GRT" else "GEQ"
 
-        if self.is_num(a) && self.is_num(b) && (a == T_REAL || b == T_REAL)
+        if (self.is_ustring(a) || self.is_ustring(b)) && (self.is_ustring(a) || self.str_lit(left).is_some()) && (self.is_ustring(b) || self.str_lit(right).is_some())
+            // UCSD strings, a string constant among them made one: a constant operand was loaded
+            // by one instruction, which becomes the address of its UCSD form.
+            if !self.is_ustring(a) then self.code[lmark] = Ins(s"LCA ${self.ustring_const(self.str_lit(left).unwrap())}")
+
+            if !self.is_ustring(b)
+                self.code.truncate(rmark)
+                self.push_str(right, rp)?
+
+            self.emit("SCMP")
+            self.emit("LDCB 0")
+            self.emit(s"${suffix}I")
+        elif self.is_num(a) && self.is_num(b) && (a == T_REAL || b == T_REAL)
             if a != T_REAL then self.emit("FLO")
             if b != T_REAL then self.emit("FLT")
 
@@ -469,10 +504,7 @@ impl Compiler
 
         if t.kind == TStr
             self.next()
-
-            if t.text.bytes.len == 1 then return Ok(Item(MConst, T_CHAR, ival = t.ival))
-
-            return Ok(Item(MConst, self.string_type(int(t.text.bytes.len)), sval = t.text))
+            return Ok(self.literal(t))
 
         if self.accept("nil") then return Ok(Item(MConst, T_NIL))
 
@@ -628,7 +660,11 @@ impl Compiler
 
                 if d.byte then return fail(p, "a component of a packed variable cannot be a variable parameter")
 
-                if d.ty != prm.ty && !(self.is_string(d.ty) && self.is_string(prm.ty) && self.str_len(d.ty) == self.str_len(prm.ty))
+                // Two strings of one length are one type here; a UCSD string variable is passed only
+                // to a parameter of its own maximum length, which its procedure stores within.
+                val same_ustring = self.is_ustring(d.ty) && self.is_ustring(prm.ty) && self.ty(d.ty).hi == self.ty(prm.ty).hi
+
+                if d.ty != prm.ty && !same_ustring && !(self.is_string(d.ty) && self.is_string(prm.ty) && self.str_len(d.ty) == self.str_len(prm.ty))
                     return fail(p, s"the variable is ${self.type_name(d.ty)}, but variable parameter '${prm.name}' is ${self.type_name(prm.ty)}")
 
                 if d.sym >= 0

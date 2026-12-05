@@ -6,7 +6,8 @@ Bitty Pascal's interpreter in Bitty8 assembly on the Bitty 1000 (56 K RAM, 8 K R
 swappable code segments — but the encoding, the frame layout and the file format are this page's own.
 The language it serves is the Report's (Jensen and Wirth, *Pascal User Manual and Report*, 2nd
 edition, 1978); where the Report leaves a meaning to the implementation (`mod` of a negative, the
-case of `TRUE` and `FALSE` when written, the default field widths), this page decides it.
+case of `TRUE` and `FALSE` when written, the default field widths), this page decides it. UCSD Pascal's
+`string[n]` and its routines are served too, as an extension (§ 6, Strings).
 
 **Two interpreters that follow this page agree bit for bit**: on every byte a program writes, on every
 value it computes (reals included), and on the trap that ends it, if one does. What is left to an
@@ -26,7 +27,8 @@ output never depends on it. The programs under `tests/pcode/` are the shared ora
 | pointer | 2 bytes | a data address; `nil` = 0 |
 | set | 32 bytes | elements 0..255; element `e` is bit `e mod 8` of byte `e div 8` |
 | array, record | their elements in order | no padding and no alignment anywhere |
-| packed array of char | 1 byte per element | a string is one of these |
+| packed array of char | 1 byte per element | the Report's string is one of these |
+| string[n] | n + 1 bytes | UCSD's string, 1 ≤ n ≤ 255: the length byte L, then n bytes of which the first L are the characters |
 
 **Words are little-endian and need no alignment.** A word may sit at any address.
 
@@ -157,8 +159,8 @@ An instruction is a one-byte opcode followed by its operands:
 All address arithmetic (`INCA`, `IXA`, `IND`'s offset, the opcodes that add an offset to MP or GP)
 wraps modulo 65536 and never traps. **Every opcode that reads or writes through a popped address traps
 `NIL` when that address is 0**, before any offset is added: `IND`, `STO`, `LDB`, `STB`, `LDM`, `STM`,
-`MOV` (either address), `LDS`, `STS`, the `…M` comparisons, `NEW`, `DSP`, and the services that read
-or write memory. An address computed from a valid one never becomes 0 in a conforming program, and
+`MOV` (either address), `LDS`, `STS`, the `…M` comparisons, the string opcodes `SAS` .. `SPLT`, `NEW`,
+`DSP`, and the services that read or write memory. An address computed from a valid one never becomes 0 in a conforming program, and
 `CHKN` checks a pointer that is about to be offset without being read.
 
 ## 5. Traps
@@ -178,7 +180,7 @@ with status 2 after a trap.
 | 1 | `OVERFLOW` | integer arithmetic whose result is outside −32768..32767 |
 | 2 | `DIVZERO` | `DVI`, `MODI` or `DVR` by zero |
 | 3 | `MODULUS` | `MODI` by a negative divisor |
-| 4 | `RANGE` | `CHK` |
+| 4 | `RANGE` | `CHK`; a string index or position outside the string (`SIX`, `SCPY`, `SDEL`, `SINS`) |
 | 5 | `NIL` | an access through address 0; `CHKN`; `DSP` of nil |
 | 6 | `SETRANGE` | a set element outside 0..255; `STS` of a set with an element beyond its storage |
 | 7 | `CASE` | `XJP` with no matching label |
@@ -195,6 +197,7 @@ with status 2 after a trap.
 | 18 | `DISPOSE` | `DSP` of a pointer that is not a live heap block (where the interpreter can tell) |
 | 19 | `FILEMODE` | a file service its file's mode or kind does not allow: `get` or `read` on a file not reset, `put` or `write` on one not rewritten, `eof` or `f^` on one neither, `eoln` or a text service on a file of T, `reset` or `rewrite` of a standard file (§ 9) |
 | 20 | `FILEIO` | the host cannot do what a file service asks: read, create or write a host file, or give another handle (§ 9) |
+| 21 | `STRING` | a string longer than the string that is to hold it (`SAS`, `SCAT`, `SINS`, `SCVI`) |
 
 Reasons 1–63 are the machine's. `TRP n` raises reason `n` itself; the compiler uses it for errors it
 finds in the program's code paths (a `case` table's gaps are `TRP 7`), and a reason with no name here
@@ -314,7 +317,7 @@ Every result outside −32768..32767 traps `OVERFLOW`.
 | 5A | `LEQS` | | s₁ s₂ → b | s₁ ⊆ s₂ |
 | 5B | `GEQS` | | s₁ s₂ → b | s₁ ⊇ s₂ |
 
-### Strings and byte arrays
+### Packed strings and byte arrays
 
 Each compares the B bytes at two addresses as unsigned bytes, the first difference deciding.
 
@@ -326,6 +329,36 @@ Each compares the B bytes at two addresses as unsigned bytes, the first differen
 | 63 | `LEQM` | B | a₁ a₂ → b | ≤ |
 | 64 | `GRTM` | B | a₁ a₂ → b | > |
 | 65 | `GEQM` | B | a₁ a₂ → b | ≥ |
+
+### Strings
+
+UCSD's `string[n]` (§ 1) is worked on through its address: the byte at `a` is its length L, and its
+characters are the bytes `a+1 .. a+L`. The machine never knows n except where an opcode's `ub` gives it
+(1..255; 0 traps `OPCODE`), and it never reads beyond `a+L` of a source or writes beyond `a+ub` of a
+destination (`SCPY`, which has no ub, writes exactly n + 1 bytes). **Every string opcode reads all its operands' bytes before it writes any**, so a source
+and a destination may be the same string or overlap. Traps are checked in the order written: first
+`NIL` on the popped addresses, then `RANGE`, then `STRING`; a trapping opcode writes nothing. A string
+constant is a pool entry holding the length byte and then the characters, pushed with `LCA`.
+
+| Hex | Name | Operands | Stack | Semantics |
+| --- | --- | --- | --- | --- |
+| 66 | `SAS` | ub | a₁ a₂ → | assign: copy the string at a₂ (L + 1 bytes) to a₁, a `string[ub]`; L > ub traps `STRING` |
+| 67 | `SIX` | | a i → a' | index: push a + i, the address of character i; i outside 1..L traps `RANGE` |
+| 68 | `SCAT` | ub | a₁ a₂ → | append the string at a₂ to the `string[ub]` at a₁; L₁ + L₂ > ub traps `STRING` |
+| 69 | `SCMP` | | a₁ a₂ → i | compare: −1, 0 or 1 as the string at a₁ is less than, equal to or greater than the one at a₂. The characters are compared as unsigned bytes up to the shorter length, the first difference deciding; with none, the shorter is the less, and equal lengths are equal |
+| 6A | `SCPY` | | a₁ a₂ i n → | copy: the n characters of the string at a₂ from character i become the string at a₁ (n + 1 bytes written); unless i ≥ 1, n ≥ 0 and i + n − 1 ≤ L₂, traps `RANGE` |
+| 6B | `SDEL` | | a i n → | delete n characters of the string at a from character i, those after them moving down; unless i ≥ 1, n ≥ 0 and i + n − 1 ≤ L, traps `RANGE` |
+| 6C | `SINS` | ub | a₁ a₂ i → | insert the string at a₁ into the `string[ub]` at a₂ before its character i (i = L₂ + 1 appends); i outside 1..L₂ + 1 traps `RANGE`, then L₁ + L₂ > ub traps `STRING` |
+| 6D | `SPOS` | | a₁ a₂ → i | the least k ≥ 1 at which the L₁ characters of the string at a₂ from character k are those of the string at a₁; 0 when there is none or L₁ = 0 |
+| 6E | `SCVI` | ub | i a → | the integer i in decimal (a `-` before a negative, no spaces) becomes the `string[ub]` at a; more than ub characters traps `STRING` |
+| 6F | `SPLT` | | a → a' n | push a + 1 and L: the string's characters as `WRS` and `FWRS` take them |
+
+**A program's strings, compiled.** `s := e` is `SAS n`, n the destination's maximum length. A value
+parameter is passed as its address and copied with `SAS` into the procedure's own local. `concat`,
+`copy` and `str` build their result in a 256-byte temporary of the calling frame (`SAS 255` then
+`SCAT 255` for each further argument; `SCPY`). `s[i]` is `SIX`, then `LDB` or `STB`. `length(s)` is
+`LDB` on the address. `s < t` is `SCMP`, `LDCB 0`, `LESI`, and so for each comparison. `write(s)` is
+`SPLT`, `DUP` (the width is the length; `SPLT` and a width with `:w`), then `WRS`.
 
 ### Control
 
@@ -442,6 +475,7 @@ value is written) except where a row says otherwise.
 | 11 | `EOF` | → b | true when no byte is left |
 | 12 | `EOL` | → b | true when the next byte is a line end or none is left |
 | 13 | `PKC` | → c | the next char without reading it (`input^`): a line end is a space; at the end of input traps `EOF` |
+| 14 | `RDS` | a m → | read a string (UCSD): take every byte up to the next line end or the end of input, leaving the line end; the first m of them become the string at a, a `string[m]`, and the rest are dropped. At the end of input traps `EOF`; m outside 1..255 traps `OPCODE` |
 | 16 | `SQT` | r → r' | `sqrt`; r < 0 traps `REALDOMAIN` (−0 gives −0) |
 | 17 | `SIN` | r → r' | `sin` |
 | 18 | `COS` | r → r' | `cos` |
@@ -449,7 +483,7 @@ value is written) except where a row says otherwise.
 | 20 | `LN` | r → r' | `ln`; r ≤ 0 traps `REALDOMAIN` |
 | 21 | `ATN` | r → r' | `arctan` |
 
-Services 32–51 are the file services below; 14–15, 22–31 and 52–63 are reserved for more console,
+Services 32–52 are the file services below; 15, 22–31 and 53–63 are reserved for more console,
 arithmetic and file services. Any other n traps `SERVICE`.
 
 **The floating form** rounds r's exact value to max(w, 8) − 6 significant digits, ties to even, then
@@ -534,8 +568,9 @@ open for that variable (a copy, or garbage); n below is the component's bytes, *
 | 49 | `FRDI` | f → i | `RDI` from f |
 | 50 | `FRDR` | f → r | `RDR` from f |
 | 51 | `FRLN` | f → | `RLN` from f |
+| 52 | `FRDS` | a m f → | `RDS` from f |
 
-Services 41–47 trap `FILEMODE` on a file of T or a mode ≠ 2, and 48–51 on a file of T or a mode ≠ 1;
+Services 41–47 trap `FILEMODE` on a file of T or a mode ≠ 2, and 48–52 on a file of T or a mode ≠ 1;
 otherwise each is its console service, traps included, on f's stream.
 
 **A program's file operations, compiled.** `read(f, x)` on a file of T is `x := f^; get(f)`, and

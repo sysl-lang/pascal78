@@ -1,0 +1,28 @@
+program qstrings(output)
+{ UCSD strings in quiet syntax: a string type, a var parameter changed character by character, and
+  the routines building and searching a line. }
+type
+  word = string[12]
+var
+  line: string
+  w: word
+  i, at: integer
+
+procedure capitalise(var s: word)
+  if length(s) > 0 then
+    if (s[1] >= 'a') and (s[1] <= 'z') then s[1] := chr(ord(s[1]) - 32)
+
+line := ''
+for i := 1 to 3 do
+  str(i * i, w)
+  line := concat(line, w, ' ')
+writeln('[', line, ']')
+w := 'pascal'
+capitalise(w)
+insert('UCSD ', line, 1)
+line := concat(line, w)
+writeln(line, ' ', length(line):1)
+at := pos('Pascal', line)
+delete(line, 1, at - 1)
+writeln(line, at:3)
+if line = 'Pascal' then writeln('equal') else writeln('not equal')

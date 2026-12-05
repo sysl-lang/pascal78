@@ -1,0 +1,8 @@
+[hello world]
+[  leading spaces kept]
+[] 0
+[a line lon] 10
+ TRUE
+42[ and the rest]
+x[]
+[last line no newline] TRUE

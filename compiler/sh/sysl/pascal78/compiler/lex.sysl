@@ -169,7 +169,8 @@ private quoted(s: *Scanner, b: []const u8, at: usize) -> Result[Token, CError]
         else
             bytes.push(c)
 
-    if bytes.len() == 0 then return Err(CError(at, "a string has at least one character"))
+    // `''` is UCSD's empty string.
+    if bytes.len() == 0 then return Ok(Token(TStr, "", ival = 0, pos = at))
 
     Ok(Token(TStr, from_utf8_lossy(bytes.view()), ival = int(bytes[0]), pos = at))
 end quoted

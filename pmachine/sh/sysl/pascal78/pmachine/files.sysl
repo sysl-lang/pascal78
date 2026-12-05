@@ -24,6 +24,7 @@ val FWRC: u8 = 41
 val FWLN: u8 = 47
 val FRDC: u8 = 48
 val FRLN: u8 = 51
+val FRDS: u8 = 52
 
 // The console's handles.
 val H_INPUT: u8 = 1
@@ -223,6 +224,12 @@ impl Machine
             val h = self.text_handle(f, M_INSPECT)?
 
             return self.console(n - FRDC + RDC, h)
+
+        if n == FRDS
+            val f = self.pop()
+            val h = self.text_handle(f, M_INSPECT)?
+
+            return self.console(RDS, h)
 
         if n == FSTD
             val k = self.pop()

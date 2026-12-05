@@ -1,0 +1,229 @@
+module sh.sysl.pascal78.compiler
+
+// UCSD Pascal's strings, an extension the Report's programs never meet: the type `string[n]` (and
+// `string`, which is `string[80]`), its characters `s[i]`, and the routines `length`, `concat`,
+// `copy`, `pos`, `delete`, `insert` and `str` (`docs/pcode.md` § 6, Strings).
+//
+// A string is always worked on through its address. A string constant — a literal of any length,
+// `''`, or a char constant — becomes one where a string is wanted: a pool entry holding its length
+// byte and then its characters. What `concat` and `copy` answer is built in a 256-byte temporary of
+// the statement, a `string[255]`.
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+impl Compiler
+    // The constant a string token denotes: `''` UCSD's empty string, one character a char, any
+    // more the Report's `packed array [1..n] of char`.
+    literal(*self, t: Token) -> Item
+        val n = t.text.bytes.len
+
+        if n == 0 then return Item(MConst, T_EMPTYSTR)
+        if n == 1 then return Item(MConst, T_CHAR, ival = t.ival)
+
+        Item(MConst, self.string_type(int(n)), sval = t.text)
+
+    // The characters of `e` when it is a string constant.
+    str_lit(self, e: Item) -> Option[Buf[u8]]
+        if e.mode != MConst then return None
+
+        var b: Buf[u8] = buf()
+
+        if e.ty == T_CHAR
+            b.push(u8.wrap(e.ival))
+        elif self.is_string(e.ty)
+            for c in e.sval.bytes do b.push(c)
+        elif e.ty != T_EMPTYSTR
+            return None
+
+        Some(b)
+
+    // A pool entry holding the UCSD string of `chars`: its length byte, then the characters; the
+    // same string shares one.
+    ustring_const(*self, chars: Buf[u8]) -> string
+        var t = str_builder()
+
+        t.push_int(int(chars.len()))
+
+        for c in chars
+            t.push(" ")
+            t.push_int(int(c))
+
+        val text = t.finish()
+
+        self.lstrs.get(text) match
+            Some(k) -> return k
+            None -> ()
+
+        val k = s"k${self.consts.len()}"
+
+        self.consts.push(s".const $k bytes $text")
+        self.lstrs.put(text, k)
+        k
+
+    // Pushes the address of the string `e`: a UCSD string's, or a string constant's UCSD form.
+    push_str(*self, e: Item, pos: usize) -> Result[unit, CError]
+        if self.is_ustring(e.ty)
+            self.load(e)
+            return Ok(())
+
+        self.str_lit(e) match
+            Some(b) ->
+                self.emit(s"LCA ${self.ustring_const(b)}")
+                Ok(())
+            None -> fail(pos, s"a string expected, not ${self.type_name(e.ty)}")
+
+    // `string[n]` in a type, at its `[`.
+    string_length(*self) -> Result[int, CError]
+        self.next()
+
+        val p = self.pos()
+        val c = self.constant()?
+
+        if !self.is_int(c.ty) || c.ival < 1 || c.ival > 255 then return fail(p, "a string's maximum length is an integer constant in 1..255")
+
+        self.expect("]")?
+        Ok(self.new_type(Type(KString, "", hi = c.ival, size = c.ival + 1)))
+
+    // `s[i]`: character i of string `it`, checked against its current length as it is reached.
+    string_index(*self, it: Item) -> Result[Item, CError]
+        val max = self.ty(it.ty).hi
+
+        self.addr(it)
+
+        val ep = self.pos()
+        val e = self.expression()?
+
+        if !self.is_int(e.ty) then return fail(ep, s"a string's index is an integer, not ${self.type_name(e.ty)}")
+        if e.mode == MConst && (e.ival < 1 || e.ival > max) then return fail(ep, s"the index ${e.ival} is outside the characters 1..$max of ${self.type_name(it.ty)}")
+
+        self.load(e)
+        self.emit("SIX")
+        Ok(Item(MAddr, T_CHAR, byte = true))
+
+    // An integer expression at the cursor, loaded.
+    int_arg(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val e = self.expression()?
+
+        self.coerce(T_INT, e, p)
+
+    // A string expression at the cursor, its address pushed.
+    str_arg(*self) -> Result[unit, CError]
+        val p = self.pos()
+        val e = self.expression()?
+
+        self.push_str(e, p)
+
+    // A string variable at the cursor, for `what` to change.
+    string_var(*self, what: string) -> Result[Item, CError]
+        val p = self.pos()
+        val t = self.tok()
+        val ok = t.kind == TIdent && self.lookup(t.text).map((f) -> f.field >= 0 || self.syms[usize(f.sym)].kind == SVar).unwrap_or(false)
+
+        if !ok then return fail(p, s"$what takes a string variable")
+
+        val d = self.designator()?
+
+        if !self.is_ustring(d.ty) then return fail(p, s"$what takes a string variable, not ${self.type_name(d.ty)}")
+
+        Ok(d)
+
+    // A new `string[255]` temporary of the statement, its address pushed.
+    str_temp(*self) -> Item
+        val off = self.alloc(256)
+
+        self.frame_op("LA", self.level, off, -1)
+        Item(MVar, T_STR255, level = self.level, off = off)
+
+    // `length`, `concat`, `copy` or `pos`, its name read.
+    string_func(*self, id: int) -> Result[Item, CError]
+        self.expect("(")?
+
+        if id == SF_LENGTH
+            val p = self.pos()
+            val e = self.expression()?
+
+            self.expect(")")?
+
+            if !self.is_ustring(e.ty) || e.mode == MConst
+                self.str_lit(e) match
+                    Some(b) -> return Ok(Item(MConst, T_INT, ival = int(b.len())))
+                    None -> return fail(p, s"length takes a string, not ${self.type_name(e.ty)}")
+
+            self.load(e)
+            self.emit("LDB")
+            return Ok(Item(MStack, T_INT))
+
+        if id == SF_CONCAT
+            val r = self.str_temp()
+            var first = true
+
+            loop
+                if !first then self.frame_op("LA", r.level, r.off, -1)
+
+                self.str_arg()?
+                self.emit(if first then "SAS 255" else "SCAT 255")
+                first = false
+
+                if !self.accept(",") then break
+
+            self.expect(")")?
+            return Ok(r)
+
+        if id == SF_COPY
+            val r = self.str_temp()
+
+            self.str_arg()?
+            self.expect(",")?
+            self.int_arg()?
+            self.expect(",")?
+            self.int_arg()?
+            self.expect(")")?
+            self.emit("SCPY")
+            return Ok(r)
+
+        self.str_arg()?
+        self.expect(",")?
+        self.str_arg()?
+        self.expect(")")?
+        self.emit("SPOS")
+        Ok(Item(MStack, T_INT))
+    end string_func
+
+    // `delete`, `insert` or `str`, its name read.
+    string_proc(*self, id: int) -> Result[unit, CError]
+        self.expect("(")?
+
+        if id == SP_DELETE
+            self.addr(self.string_var("delete")?)
+            self.expect(",")?
+            self.int_arg()?
+            self.expect(",")?
+            self.int_arg()?
+            self.expect(")")?
+            self.emit("SDEL")
+        elif id == SP_INSERT
+            self.str_arg()?
+            self.expect(",")?
+
+            val d = self.string_var("insert")?
+
+            self.addr(d)
+            self.expect(",")?
+            self.int_arg()?
+            self.expect(")")?
+            self.emit(s"SINS ${self.ty(d.ty).hi}")
+        else
+            self.int_arg()?
+            self.expect(",")?
+
+            val d = self.string_var("str")?
+
+            self.addr(d)
+            self.expect(")")?
+            self.emit(s"SCVI ${self.ty(d.ty).hi}")
+
+        Ok(())
+    end string_proc
+end Compiler

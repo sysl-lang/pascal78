@@ -1,0 +1,204 @@
+; UCSD strings (a length byte, then the characters): every string opcode at its edges. A full
+; string, an empty one, a copy of no characters just past the end, an insert that appends, a string
+; appended to itself, and comparisons deciding by a difference and by length.
+.const hello bytes 5 104 101 108 108 111
+.const lo bytes 2 108 111
+.const xyz bytes 3 120 121 122
+.const empty bytes 0
+.proc main 1 0 272          ; A: string[10] at 8, B: string[255] at 19, C: string[3] at 275
+    LLA 8                   ; A := 'hello'; writeln(A)
+    LCA hello
+    SAS 10
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LLA 275                 ; C := 'xyz', exactly full; writeln(C:5)
+    LCA xyz
+    SAS 3
+    LLA 275
+    SPLT
+    LDCB 5
+    CSP WRS
+    CSP WLN
+    LLA 8                   ; writeln(A:2): only the first two
+    SPLT
+    LDCB 2
+    CSP WRS
+    CSP WLN
+    LLA 8                   ; writeln(A[1], A[5])
+    LDCB 1
+    SIX
+    LDB
+    LDCB 1
+    CSP WRC
+    LLA 8
+    LDCB 5
+    SIX
+    LDB
+    LDCB 1
+    CSP WRC
+    CSP WLN
+    LLA 8                   ; A[1] := 'j'
+    LDCB 1
+    SIX
+    LDCB 'j'
+    STB
+    LLA 8                   ; A := A + 'lo'; writeln(A)
+    LCA lo
+    SCAT 10
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LLA 19                  ; B := A; B := B + B; writeln(B)
+    LLA 8
+    SAS 255
+    LLA 19
+    LLA 19
+    SCAT 255
+    LLA 19
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LCA hello               ; SCMP: equal, greater, less, shorter, both empty
+    LCA hello
+    SCMP
+    LDCB 3
+    CSP WRI
+    LCA lo
+    LCA hello
+    SCMP
+    LDCB 3
+    CSP WRI
+    LCA hello
+    LCA lo
+    SCMP
+    LDCB 3
+    CSP WRI
+    LCA empty
+    LCA lo
+    SCMP
+    LDCB 3
+    CSP WRI
+    LCA empty
+    LCA empty
+    SCMP
+    LDCB 3
+    CSP WRI
+    CSP WLN
+    LLA 275                 ; C := copy('hello', 1, 2); a prefix is less
+    LCA hello
+    LDCB 1
+    LDCB 2
+    SCPY
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 275
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    LLA 275
+    LCA hello
+    SCMP
+    LDCB 3
+    CSP WRI
+    LCA hello
+    LLA 275
+    SCMP
+    LDCB 3
+    CSP WRI
+    CSP WLN
+    LLA 275                 ; C := copy('hello', 6, 0): no characters, from just past the end
+    LCA hello
+    LDCB 6
+    LDCB 0
+    SCPY
+    LDCB '['
+    LDCB 1
+    CSP WRC
+    LLA 275
+    SPLT
+    DUP
+    CSP WRS
+    LDCB ']'
+    LDCB 1
+    CSP WRC
+    CSP WLN
+    LLA 8                   ; delete(A, 6, 2) to the end; delete(A, 1, 1)
+    LDCB 6
+    LDCB 2
+    SDEL
+    LLA 8
+    LDCB 1
+    LDCB 1
+    SDEL
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LCA xyz                 ; insert('xyz', A, 3); insert('lo', A, 8), which appends
+    LLA 8
+    LDCB 3
+    SINS 10
+    LCA lo
+    LLA 8
+    LDCB 8
+    SINS 10
+    LLA 8
+    SPLT
+    DUP
+    CSP WRS
+    CSP WLN
+    LCA lo                  ; pos: found, empty pattern, absent, a string in itself
+    LLA 8
+    SPOS
+    LDCB 3
+    CSP WRI
+    LCA empty
+    LLA 8
+    SPOS
+    LDCB 3
+    CSP WRI
+    LCA hello
+    LLA 8
+    SPOS
+    LDCB 3
+    CSP WRI
+    LLA 8
+    LLA 8
+    SPOS
+    LDCB 3
+    CSP WRI
+    CSP WLN
+    LDCI -32768             ; str(-32768, B); str(0, C); str(999, C), exactly full
+    LLA 19
+    SCVI 255
+    LLA 19
+    SPLT
+    LDCB 7
+    CSP WRS
+    LDCB 0
+    LLA 275
+    SCVI 3
+    LLA 275
+    SPLT
+    LDCB 2
+    CSP WRS
+    LDCI 999
+    LLA 275
+    SCVI 3
+    LLA 275
+    SPLT
+    LDCB 4
+    CSP WRS
+    CSP WLN
+    RET 0

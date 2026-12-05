@@ -1,0 +1,44 @@
+[] 0
+[x] 1
+[hello] 5
+[lit] 3
+[ab] 2
+hello HELLO
+[changed] 7
+hello
+ho 5
+jello
+abc 3
+ell
+jello, world
+jello
+[jello]
+[o]
+[]
+[]
+  3  4  1  0  0  0
+bcdef
+bcde
+be
+[be]
+[]
+abce
+abcde
+abcdef
+>>abcdef
+>>abcdef
+>>abcdef>>abcdef
+abc
+[0]
+[-32768]
+12345 5
+999
+ TRUE TRUE TRUE TRUEFALSE TRUE TRUE TRUE
+ TRUE TRUE TRUE TRUEFALSE
+|  abc|ab||abc|
+xyz
+Ada! Ada L. 36
+112233
+x23y
+b
+hi there 8 8 1 0

@@ -88,6 +88,15 @@ real 13 (`-1.234568E+03`) and a string its length, `page` writes a form feed, an
 line ends with byte 10, a last line without one reads as though it had one, and a file that is not
 a program parameter is a scratch file that vanishes with its variable.
 
+UCSD Pascal's strings are there too, as extensions that leave every 1978 program's meaning as it was:
+the type `string[n]` (n in 1..255; `string` is `string[80]`), a length byte then the characters,
+assignable between maximum lengths with a run-time check that the value fits; `''` and any string
+constant as a string; `s[i]` for i in 1..`length(s)`; comparison by characters, then by length;
+`length`, `concat` (of any number of strings), `copy`, `pos`, `delete`, `insert` and `str`; `read`
+of a string taking the rest of the line, and `write` of one its current length. An index, place or
+count outside the string traps `RANGE`, and a string too long for where it goes traps `STRING`.
+`string` and the routines' names are predeclared like the Report's, so a program may declare its own.
+
 ## The plan
 
 1. **The p-machine on the Mac**, in sysl: a textual p-code assembler and disassembler, and an
