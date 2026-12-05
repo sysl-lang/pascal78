@@ -1,8 +1,10 @@
 # pascal78
 
 pascal78 is Pascal as Jensen and Wirth's *Pascal User Manual and Report* (2nd edition, 1978)
-defines it — the 1978 language, not a modern or Object Pascal — compiled to p-code and run on a
-p-machine, for the Mac and for the Bitty 1000, a fictional 1978 home computer with an 8-bit Bitty8
+defines it — the 1978 language, not a modern or Object Pascal — with UCSD Pascal's extensions
+(strings, include files, `exit` and `halt`) on top, every one leaving a 1978 program's meaning as it
+was. It can also be written in quiet syntax, by indentation ([`docs/quiet.md`](docs/quiet.md)). It
+is compiled to p-code and run on a p-machine, for the Mac and for the Bitty 1000, a fictional 1978 home computer with an 8-bit Bitty8
 CPU, 56 K of RAM, 8 K of ROM and 5¼" floppies.
 
 The p-machine is in the spirit of the UCSD p-System's — a byte-coded stack machine with swappable
