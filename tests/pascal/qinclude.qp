@@ -1,0 +1,11 @@
+program qinclude(output)
+{ Quiet include files, each written at column 0: declarations at the program's level, statements
+  in the middle of a body, laid down at the indentation of their directive. }
+{$I qinc/decls.inc}
+sum := 0
+for i := 1 to limit do
+  if odd(i) then
+    {$I qinc/odd.inc}
+  else
+    writeln(i:1, ' even')
+writeln('sum ', sum:1)

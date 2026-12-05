@@ -2,13 +2,14 @@
 // in quiet syntax (`docs/quiet.md`). Without `-o` the file is written beside the source with `.p78` in
 // place of `.pas` or `.qp`; with `-S` the p-code text is written instead, to `prog.pa`, which `p78as`
 // assembles; with `-P` a quiet-syntax program is written as the standard Pascal it stands for, to
-// `prog.pas`. A compile error is printed to stderr as `file:line:col: message`, and the exit status
-// is 1.
+// `prog.pas`, each include file's text written in place of its directive. Include files
+// (`{$I name}`) are read relative to the file holding the directive. A compile error is printed to
+// stderr as `file:line:col: message`, naming the file it is in, and the exit status is 1.
 
 import sysl.fs.{read_bytes, write_bytes}
 import sysl.text.from_utf8_lossy
 import pcode.sh.sysl.pascal78.pcode.write
-import sh.sysl.pascal78.compiler.{compile, compile_source, is_quiet, located, quiet_standard}
+import sh.sysl.pascal78.compiler.{compile_files, compile_with, host_files, is_quiet, quiet_standard_files}
 
 private val usage = "usage: p78c <prog.pas | prog.qp> [-o <out>] [-S | -P]\n" +
                     "  compiles prog.pas, or prog.qp in quiet syntax, to the p-code file prog.p78\n" +
@@ -60,15 +61,15 @@ main(args: []string)
         Err(e) -> fail(s"p78c: cannot read '$input': $e")
     val source = from_utf8_lossy(bytes.view())
     val out = if pascal_out
-        quiet_standard(source) match
+        quiet_standard_files(input, source, host_files) match
             Ok(t) -> t.bytes
-            Err(e) -> fail(located(input, source, e))
+            Err(e) -> fail(e)
     elif text_out
-        compile_source(input, source) match
+        compile_files(input, source, host_files) match
             Ok(t) -> t.bytes
-            Err(e) -> fail(located(input, source, e))
+            Err(e) -> fail(e)
     else
-        compile(input, source) match
+        compile_with(input, source, host_files) match
             Ok(f) -> write(f).view()
             Err(e) -> fail(e)
 

@@ -91,6 +91,10 @@ procedures are there as extensions a 1978 program cannot notice (it may still de
 itself): `exit(name)`, which returns from the most recent activation of the program or of a
 procedure or function it is inside, and `halt`, which ends the program at once.
 
+UCSD Pascal's include files are there as an extension: a comment `{$I name}` or `(*$I name*)`
+stands for the text of the file `name`, read relative to the file holding it (they nest, and an
+error in one names that file, its line and its column).
+
 ## The plan
 
 1. **The p-machine on the Mac**, in sysl: a textual p-code assembler and disassembler, and an
